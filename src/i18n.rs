@@ -1,95 +1,256 @@
 use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, env, sync::OnceLock};
 
-#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Language {
     #[default]
-    Russian,
+    System,
     English,
+    Russian,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedLanguage {
+    English,
+    Russian,
 }
 
 impl Language {
-    pub fn translate(self, text: &str) -> String {
-        if self == Self::Russian { return text.into(); }
-        let mut result = text.to_owned();
-        for (russian, english) in TRANSLATIONS {
-            result = result.replace(russian, english);
+    pub const OPTIONS: [Self; 3] = [Self::System, Self::English, Self::Russian];
+
+    pub fn resolve(self) -> ResolvedLanguage {
+        match self {
+            Self::English => ResolvedLanguage::English,
+            Self::Russian => ResolvedLanguage::Russian,
+            Self::System => detect_system_language(),
         }
-        result
     }
 }
 
-// Longer phrases precede the individual status words they may contain.
-const TRANSLATIONS: &[(&str, &str)] = &[
-    ("Если нужны права доступа, установите правила udev по инструкции в README. После этого переподключите приёмник. Запускать приложение через sudo не нужно.", "If access is denied, install the udev rules from the README and reconnect the receiver. Run Battery Life as your regular user."),
-    ("Во время зарядки приёмник не сообщает текущий процент", "The receiver does not report a percentage while charging"),
-    ("Приблизительный уровень, сообщённый устройством", "Approximate level reported by the device"),
-    ("Значение, сообщённое устройством", "Reading reported by the device"),
-    ("Приёмник сообщает, что наушники выключены", "The receiver reports that the headset is off"),
-    ("Мышь спит или отключена от приёмника", "The mouse is asleep or disconnected from the receiver"),
-    ("Нет ответа: устройство выключено, спит или протокол не поддерживается", "No response: the device is off, asleep, or its protocol is unsupported"),
-    ("Установите правила udev по инструкции в README и переподключите устройство", "Install the udev rules from the README and reconnect the device"),
-    ("Приёмник обнаружен, но HID-интерфейс недоступен. Проверьте права и ограничения среды запуска", "Receiver detected, but its HID interface is inaccessible. Check permissions and sandbox restrictions"),
-    ("Bluetooth подключён, но устройство не сообщает заряд через BlueZ", "Bluetooth is connected, but BlueZ has no battery reading"),
-    ("Показан последний известный заряд", "Showing the last known charge"),
-    ("Устройство отключено", "Device disconnected"),
-    ("Для 2,4 ГГц протокол заряда не подтверждён; проверяются системные источники", "The 2.4 GHz battery protocol is unconfirmed; checking system sources"),
-    ("Подключите мышь и её USB-приёмник", "Connect the mouse and its USB receiver"),
-    ("Подключите мышь и её LIGHTSPEED-приёмник", "Connect the mouse and its LIGHTSPEED receiver"),
-    ("Подключите геймпад по Bluetooth в режиме X", "Connect the controller over Bluetooth in X mode"),
-    ("Подключите наушники и их USB-приёмник", "Connect the headset and its USB receiver"),
-    ("Приёмник не подтвердил модель", "Receiver did not confirm the model"),
-    ("Ответ MCHOSE не содержит статуса батареи", "MCHOSE reply has no battery status"),
-    ("Неизвестный ответ MCHOSE о батарее", "Unknown MCHOSE battery reply"),
-    ("Мышь не сообщает", "Mouse does not report"),
-    ("Неполная отправка запроса", "Incomplete query write"),
-    ("Протокол не реализован", "Protocol not implemented"),
-    ("запрос идентификации", "identification query"), ("ответ идентификации", "identification reply"),
-    ("запрос связи", "connection query"), ("ответ о связи", "connection reply"),
-    ("запрос заряда", "battery query"), ("ответ о заряде", "battery reply"),
-    ("Системный D-Bus недоступен", "System D-Bus unavailable"),
-    ("Не удалось сохранить историю заряда", "Could not save battery history"),
-    ("Последние данные, не текущее измерение", "Last known reading, not a current measurement"),
-    ("Автообновление каждые 30 секунд. Недоступный заряд не означает 0%.", "Checked every 30 seconds. Unavailable charge does not mean 0%."),
-    ("Автообновление: 30 с.", "Automatic check: 30 s."),
-    ("Устройства не обнаружены", "No devices detected"),
-    ("Нужны права доступа", "Access required"), ("Заряд недоступен", "Charge unavailable"),
-    ("Не обнаружено", "Not detected"), ("Нет данных", "No data"),
-    ("Низкий заряд", "Low battery"), ("низкий заряд", "low battery"),
-    ("Тестовое уведомление", "Test notification"),
-    ("Проверка уведомления и звука.", "Testing notifications and sound."),
-    ("Заряжается", "Charging"), ("зарядка", "charging"),
-    ("Отключено", "Disconnected"), ("отключено", "disconnected"), ("устарело", "stale"),
-    ("Критический", "Critical"), ("Низкий", "Low"), ("Средний", "Medium"), ("Высокий", "High"), ("Полный", "Full"),
-    ("Беспроводное устройство", "Wireless device"), ("Устройство Bluetooth", "Bluetooth device"),
-    ("Ориентация значка", "Icon orientation"), ("Стиль значка", "Icon style"),
-    ("Вверх ногами", "Upside down"), ("Набок влево", "Rotate left"), ("Набок вправо", "Rotate right"),
-    ("Обычная", "Default"), ("Обычный", "Regular"), ("Монохром", "Monochrome"),
-    ("Открыть окно", "Open window"), ("Настройки", "Settings"), ("Выход", "Quit"),
-    ("Последний ответ", "Last response"), ("Источник", "Source"),
-    ("Устройство", "Device"), ("Заряд", "Charge"),
-];
+fn detect_system_language() -> ResolvedLanguage {
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(value) = env::var(var) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return parse_locale(trimmed);
+            }
+        }
+    }
+    ResolvedLanguage::English
+}
+
+fn parse_locale(locale: &str) -> ResolvedLanguage {
+    let primary = locale
+        .split(['.', '@', '_', '-'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if primary == "ru" {
+        ResolvedLanguage::Russian
+    } else {
+        ResolvedLanguage::English
+    }
+}
+
+fn en_catalog() -> &'static BTreeMap<String, String> {
+    static EN: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+    EN.get_or_init(|| serde_json::from_str(include_str!("../locales/en.json")).expect("valid en.json"))
+}
+
+fn ru_catalog() -> &'static BTreeMap<String, String> {
+    static RU: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+    RU.get_or_init(|| serde_json::from_str(include_str!("../locales/ru.json")).expect("valid ru.json"))
+}
+
+impl ResolvedLanguage {
+    pub fn t(self, key: &str) -> &'static str {
+        let preferred = match self {
+            Self::English => en_catalog(),
+            Self::Russian => ru_catalog(),
+        };
+        preferred
+            .get(key)
+            .or_else(|| en_catalog().get(key))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn t_fmt(self, key: &str, args: &[(&str, String)]) -> String {
+        let mut text = self.t(key).to_owned();
+        for (name, value) in args {
+            text = text.replace(&format!("{{{name}}}"), value);
+        }
+        text
+    }
+
+    /// Translates only known generic fallback device names; user/hardware device names are never altered.
+    pub fn device_name(self, name: &str) -> String {
+        match name {
+            "Bluetooth device" | "Устройство Bluetooth" => self.t("generic_bluetooth").to_owned(),
+            "Wireless device" | "Беспроводное устройство" => self.t("generic_wireless").to_owned(),
+            _ => name.to_owned(),
+        }
+    }
+
+    pub fn level(self, level: &str) -> String {
+        match normalize_level(level) {
+            Some("Critical") => self.t("level_critical").to_owned(),
+            Some("Low") => self.t("level_low").to_owned(),
+            Some("Medium") => self.t("level_medium").to_owned(),
+            Some("High") => self.t("level_high").to_owned(),
+            Some("Full") => self.t("level_full").to_owned(),
+            _ => level.to_owned(),
+        }
+    }
+
+    /// Translates internal message strings produced in canonical English (including composed detail/warning strings).
+    pub fn message(self, text: &str) -> String {
+        if self == Self::English || text.is_empty() {
+            return text.to_owned();
+        }
+        let en = en_catalog();
+        let ru = ru_catalog();
+        if let Some(key) = en.iter().find_map(|(k, v)| (v == text).then_some(k)) {
+            if let Some(translated) = ru.get(key) {
+                return translated.clone();
+            }
+        }
+        // Handle composed detail messages with prefix/suffix or dynamic context.
+        let prefix_en = en.get("detail_last_known_prefix").map(String::as_str).unwrap_or("");
+        if let Some(rest) = text.strip_prefix(prefix_en).filter(|_| !prefix_en.is_empty()) {
+            return format!("{}{}", self.t("detail_last_known_prefix"), self.message(rest));
+        }
+        let suffix_en = en.get("detail_last_known_suffix").map(String::as_str).unwrap_or("");
+        if let Some(base) = text.strip_suffix(suffix_en).filter(|_| !suffix_en.is_empty()) {
+            return format!("{}{}", self.message(base), self.t("detail_last_known_suffix"));
+        }
+        for (warn_key, sep) in [("warn_system_dbus", ": "), ("warn_save_history", ": ")] {
+            let prefix = format!("{}{sep}", en.get(warn_key).map(String::as_str).unwrap_or(""));
+            if let Some(rest) = text.strip_prefix(&prefix) {
+                return format!("{}{sep}{rest}", self.t(warn_key));
+            }
+        }
+        translate_dynamic_protocol_message(self, text).unwrap_or_else(|| text.to_owned())
+    }
+}
+
+fn translate_dynamic_protocol_message(lang: ResolvedLanguage, text: &str) -> Option<String> {
+    if lang == ResolvedLanguage::English {
+        return None;
+    }
+    if let Some(rest) = text.strip_prefix("Unknown MCHOSE battery reply (level ") {
+        if let Some((percent, tail)) = rest.split_once(", status ") {
+            if let Some(status) = tail.strip_suffix(')') {
+                return Some(lang.t_fmt("detail_mchose_unknown", &[("percent", percent.into()), ("status", status.into())]));
+            }
+        }
+    }
+    if let Some(rest) = text.strip_prefix("Receiver did not confirm ZAOPIN Z2 Max (CID ") {
+        if let Some((cid, tail)) = rest.split_once(", MID ") {
+            if let Some(mid) = tail.strip_suffix(')') {
+                return Some(lang.t_fmt("detail_zaopin_model_mismatch", &[("cid", cid.into()), ("mid", mid.into())]));
+            }
+        }
+    }
+    if let Some(rest) = text.strip_prefix("Incomplete query write: ") {
+        if let Some((written, expected)) = rest.split_once('/') {
+            return Some(lang.t_fmt("detail_incomplete_write", &[("written", written.into()), ("expected", expected.into())]));
+        }
+    }
+    if let Some((head, tail)) = text.split_once(": ") {
+        let translated_head = head
+            .replace("identification query", "запрос идентификации")
+            .replace("identification reply", "ответ идентификации")
+            .replace("connection query", "запрос связи")
+            .replace("connection reply", "ответ о связи")
+            .replace("battery query", "запрос заряда")
+            .replace("battery reply", "ответ о заряде");
+        if translated_head != head {
+            return Some(format!("{translated_head}: {}", lang.message(tail)));
+        }
+    }
+    None
+}
+
+pub fn normalize_level(level: &str) -> Option<&'static str> {
+    match level {
+        "Critical" | "Критический" => Some("Critical"),
+        "Low" | "Низкий" => Some("Low"),
+        "Medium" | "Средний" => Some("Medium"),
+        "High" | "Высокий" => Some("High"),
+        "Full" | "Полный" => Some("Full"),
+        _ => None,
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
-    #[test]
-    fn saved_preferences_without_language_remain_russian() {
-        let settings: crate::tray_icon::Appearance = serde_json::from_str(r#"{"orientation":"left","style":"color"}"#).unwrap();
-        assert!(settings.language == Language::Russian);
-        let settings = crate::tray_icon::Appearance { language: Language::English, ..settings };
-        let saved = serde_json::to_string(&settings).unwrap();
-        let restored: crate::tray_icon::Appearance = serde_json::from_str(&saved).unwrap();
-        assert!(restored.language == Language::English);
-        assert!(restored.orientation == crate::tray_icon::Orientation::Left);
+    fn placeholders(s: &str) -> BTreeSet<String> {
+        let mut set = BTreeSet::new();
+        let mut rest = s;
+        while let Some(start) = rest.find('{') {
+            rest = &rest[start + 1..];
+            if let Some(end) = rest.find('}') {
+                set.insert(rest[..end].to_owned());
+                rest = &rest[end + 1..];
+            } else {
+                break;
+            }
+        }
+        set
     }
 
     #[test]
-    fn translation_does_not_change_the_charge_value() {
-        assert_eq!(Language::English.translate("отключено · ≈45%"), "disconnected · ≈45%");
-        assert_eq!(Language::English.translate("Приблизительный уровень, сообщённый устройством"), "Approximate level reported by the device");
-        assert_eq!(Language::English.translate("Тестовое уведомление"), "Test notification");
-        assert_eq!(Language::English.translate("Проверка уведомления и звука."), "Testing notifications and sound.");
+    fn translation_catalogs_have_matching_keys_and_placeholders() {
+        let en = en_catalog();
+        let ru = ru_catalog();
+        assert_eq!(en.keys().collect::<BTreeSet<_>>(), ru.keys().collect::<BTreeSet<_>>());
+        for (key, en_val) in en {
+            let ru_val = &ru[key];
+            assert!(!en_val.is_empty(), "empty en value for {key}");
+            assert!(!ru_val.is_empty(), "empty ru value for {key}");
+            assert_eq!(placeholders(en_val), placeholders(ru_val), "placeholder mismatch for {key}");
+        }
+    }
+
+    #[test]
+    fn user_device_names_are_never_mutated_by_translation() {
+        assert_eq!(ResolvedLanguage::English.device_name("Наушники Заряд Низкий"), "Наушники Заряд Низкий");
+        assert_eq!(ResolvedLanguage::Russian.device_name("My Wireless Mouse"), "My Wireless Mouse");
+        assert_eq!(ResolvedLanguage::Russian.device_name("Bluetooth device"), "Устройство Bluetooth");
+        assert_eq!(ResolvedLanguage::English.device_name("Устройство Bluetooth"), "Bluetooth device");
+    }
+
+    #[test]
+    fn locale_detection_falls_back_to_english() {
+        assert_eq!(parse_locale("ru_RU.UTF-8"), ResolvedLanguage::Russian);
+        assert_eq!(parse_locale("ru"), ResolvedLanguage::Russian);
+        assert_eq!(parse_locale("en_US.UTF-8"), ResolvedLanguage::English);
+        assert_eq!(parse_locale("de_DE.UTF-8"), ResolvedLanguage::English);
+        assert_eq!(parse_locale("C"), ResolvedLanguage::English);
+    }
+
+    #[test]
+    fn saved_preferences_deserialize_all_language_variants() {
+        let legacy: crate::tray_icon::Appearance = serde_json::from_str(r#"{"orientation":"left","style":"color"}"#).unwrap();
+        assert_eq!(legacy.language, Language::System);
+        let ru: crate::tray_icon::Appearance = serde_json::from_str(r#"{"language":"russian"}"#).unwrap();
+        assert_eq!(ru.language, Language::Russian);
+        let en: crate::tray_icon::Appearance = serde_json::from_str(r#"{"language":"english"}"#).unwrap();
+        assert_eq!(en.language, Language::English);
+    }
+
+    #[test]
+    fn dynamic_protocol_errors_translate_completely() {
+        let msg = "Unknown MCHOSE battery reply (level 50, status 0x05)";
+        assert_eq!(
+            ResolvedLanguage::Russian.message(msg),
+            "Неизвестный ответ MCHOSE о батарее (уровень 50, статус 0x05)"
+        );
+        assert_eq!(ResolvedLanguage::English.message(msg), msg);
     }
 }

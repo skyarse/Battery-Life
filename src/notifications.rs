@@ -1,8 +1,14 @@
-use crate::model::{Device, State};
-use std::{collections::HashMap, path::{Path, PathBuf}, time::{Duration, Instant}};
+use crate::{
+    model::{Device, State},
+    tray_icon::Appearance,
+};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 use zbus::{blocking::Connection, zvariant::Value};
 
-const NOTIFICATION_PERCENT: u8 = 25;
 const REMINDER_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Default)]
@@ -11,55 +17,71 @@ pub struct LowBatteryAlerts {
 }
 
 impl LowBatteryAlerts {
-    pub fn update(&mut self, devices: &[Device], session: &Connection) {
-        self.check(devices, Instant::now(), |device| send(session, device));
+    pub fn update(&mut self, devices: &[Device], session: &Connection, appearance: &Appearance) {
+        self.check(devices, Instant::now(), appearance, |device| send(session, device, appearance));
     }
 
     fn check(
         &mut self,
         devices: &[Device],
         now: Instant,
+        appearance: &Appearance,
         mut notify: impl FnMut(&Device) -> zbus::Result<()>,
     ) {
+        if appearance.notification_threshold == 0 {
+            return;
+        }
         for device in devices {
-            if device.state != State::Ready {
+            if device.state != State::Ready || appearance.muted_devices.contains(&device.id) {
                 continue;
             }
-
-            let due = self.last_notified.get(&device.id)
+            let due = self
+                .last_notified
+                .get(&device.id)
                 .is_none_or(|last| now.saturating_duration_since(*last) >= REMINDER_INTERVAL);
-            let low = device.charging != Some(true)
-                && (device.percent.is_some_and(|percent| percent <= NOTIFICATION_PERCENT)
-                    || device.is_low_battery());
+            let low = device.is_low_battery_at(appearance.notification_threshold);
             if low && due {
                 match notify(device) {
-                    Ok(()) => { self.last_notified.insert(device.id.clone(), now); }
-                    Err(error) => eprintln!("Не удалось отправить уведомление для {}: {error}", device.name),
+                    Ok(()) => {
+                        self.last_notified.insert(device.id.clone(), now);
+                    }
+                    Err(error) => eprintln!("Failed to send notification for {}: {error}", device.name),
                 }
             }
         }
     }
 }
 
-fn send(session: &Connection, device: &Device) -> zbus::Result<()> {
-    let language = crate::tray_icon::Appearance::load().language;
-    send_notification(session, language, "Низкий заряд", &format!("{} — {}", device.name, device.label()))
+fn send(session: &Connection, device: &Device, appearance: &Appearance) -> zbus::Result<()> {
+    let lang = appearance.language.resolve();
+    let body = format!("{} — {}", lang.device_name(&device.name), device.label(lang));
+    send_notification(session, lang.t("notif_low_summary"), &body, appearance.notification_sound)
 }
 
-pub fn send_test(session: &Connection, language: crate::i18n::Language) -> zbus::Result<()> {
-    send_notification(session, language, "Тестовое уведомление", "Проверка уведомления и звука.")
+pub fn send_test(session: &Connection, appearance: &Appearance) -> zbus::Result<()> {
+    let lang = appearance.language.resolve();
+    send_notification(
+        session,
+        lang.t("notif_test_summary"),
+        lang.t("notif_test_body"),
+        appearance.notification_sound,
+    )
 }
 
-fn send_notification(session: &Connection, language: crate::i18n::Language, summary: &str, body: &str) -> zbus::Result<()> {
-    let sound = sound_path();
+fn send_notification(session: &Connection, summary: &str, body: &str, with_sound: bool) -> zbus::Result<()> {
+    let sound = with_sound.then(sound_path).flatten();
     let mut hints = HashMap::from([
         ("desktop-entry", Value::from("battery-life")),
         ("urgency", Value::from(1u8)),
     ]);
-    if let Some(path) = sound.as_deref().and_then(Path::to_str) {
-        hints.insert("sound-file", Value::from(path));
+    if with_sound {
+        if let Some(path) = sound.as_deref().and_then(Path::to_str) {
+            hints.insert("sound-file", Value::from(path));
+        } else {
+            eprintln!("Battery Life: bundled notification sound not found");
+        }
     } else {
-        eprintln!("Battery Life: файл звука уведомления не найден");
+        hints.insert("suppress-sound", Value::from(true));
     }
     session.call_method(
         Some("org.freedesktop.Notifications"),
@@ -67,16 +89,26 @@ fn send_notification(session: &Connection, language: crate::i18n::Language, summ
         Some("org.freedesktop.Notifications"),
         "Notify",
         &(
-            "Battery Life", 0u32, "battery-caution-symbolic", language.translate(summary),
-            language.translate(body), Vec::<&str>::new(), hints, -1i32,
+            "Battery Life",
+            0u32,
+            "battery-caution-symbolic",
+            summary,
+            body,
+            Vec::<&str>::new(),
+            hints,
+            -1i32,
         ),
     )?;
     Ok(())
 }
 
 fn sound_path() -> Option<PathBuf> {
-    let installed = std::env::current_exe().ok()
-        .and_then(|exe| exe.parent()?.join("../share/battery-life/sounds/low-battery.wav").canonicalize().ok());
+    let installed = std::env::current_exe().ok().and_then(|exe| {
+        exe.parent()?
+            .join("../share/battery-life/sounds/low-battery.wav")
+            .canonicalize()
+            .ok()
+    });
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/sounds/low-battery.wav");
     installed.or(Some(source)).filter(|path| path.is_file())
 }
@@ -100,8 +132,9 @@ mod tests {
     }
 
     #[test]
-    fn alerts_start_at_twenty_five_and_keep_the_interval_across_threshold_fluctuations() {
+    fn alerts_start_at_threshold_and_keep_the_interval_across_fluctuations() {
         let mut alerts = LowBatteryAlerts::default();
+        let appearance = Appearance::default();
         let mut device = Device::new("mouse", "Mouse", "");
         let start = Instant::now();
         let mut sent = 0;
@@ -121,45 +154,42 @@ mod tests {
         ] {
             device.reading(Some(percent), None, Some(charging), false, "test");
             device.state = state;
-            if percent == 25 {
-                assert!(!device.is_low_battery());
-            }
-            alerts.check(std::slice::from_ref(&device), start + Duration::from_secs(elapsed), |_| {
-                sent += 1;
-                Ok(())
-            });
+            alerts.check(
+                std::slice::from_ref(&device),
+                start + Duration::from_secs(elapsed),
+                &appearance,
+                |_| {
+                    sent += 1;
+                    Ok(())
+                },
+            );
             assert_eq!(sent, expected, "at {elapsed} seconds");
         }
     }
 
     #[test]
-    fn charging_and_unavailable_readings_keep_the_hourly_interval() {
+    fn respects_disabled_threshold_custom_threshold_and_muted_devices() {
         let mut alerts = LowBatteryAlerts::default();
         let mut device = Device::new("mouse", "Mouse", "");
-        let start = Instant::now();
+        device.reading(Some(18), None, Some(false), false, "test");
+        let now = Instant::now();
         let mut sent = 0;
-        for (elapsed, percent, charging, state, expected) in [
-            (0, 15, false, State::Stale, 0),
-            (1, 15, false, State::Ready, 1),
-            (2, 15, false, State::Missing, 1),
-            (60, 15, true, State::Ready, 1),
-            (120, 20, false, State::Ready, 1),
-            (3600, 15, false, State::Ready, 1),
-            (3601, 15, false, State::Stale, 1),
-            (3602, 15, false, State::Ready, 2),
-            (3603, 15, false, State::Ready, 2),
-            (3604, 15, true, State::Ready, 2),
-            (3605, 15, false, State::Ready, 2),
-            (7202, 15, true, State::Ready, 2),
-            (7203, 15, false, State::Ready, 3),
-        ] {
-            device.reading(Some(percent), None, Some(charging), false, "test");
-            device.state = state;
-            alerts.check(std::slice::from_ref(&device), start + Duration::from_secs(elapsed), |_| {
-                sent += 1;
-                Ok(())
-            });
-            assert_eq!(sent, expected, "at {elapsed} seconds");
-        }
+
+        let disabled = Appearance { notification_threshold: 0, ..Appearance::default() };
+        alerts.check(std::slice::from_ref(&device), now, &disabled, |_| { sent += 1; Ok(()) });
+        assert_eq!(sent, 0);
+
+        let mut muted = Appearance::default();
+        muted.muted_devices.insert("mouse".into());
+        alerts.check(std::slice::from_ref(&device), now, &muted, |_| { sent += 1; Ok(()) });
+        assert_eq!(sent, 0);
+
+        let low_threshold = Appearance { notification_threshold: 15, ..Appearance::default() };
+        alerts.check(std::slice::from_ref(&device), now, &low_threshold, |_| { sent += 1; Ok(()) });
+        assert_eq!(sent, 0);
+
+        let custom = Appearance { notification_threshold: 20, ..Appearance::default() };
+        alerts.check(std::slice::from_ref(&device), now, &custom, |_| { sent += 1; Ok(()) });
+        assert_eq!(sent, 1);
     }
 }
