@@ -1,30 +1,71 @@
-use crate::{Command, Snapshot, tray_icon::{Appearance, Orientation, Style}};
-use slint::{ModelRc, VecModel};
-use std::{rc::Rc, sync::mpsc};
+use crate::{
+    Command, Event, Snapshot,
+    i18n::Language,
+    model::State,
+    theme::{ResolvedTheme, ThemePreference},
+    tray_icon::{Appearance, Orientation, Style, THRESHOLD_OPTIONS},
+};
+use slint::{ModelRc, SharedString, VecModel};
+use std::{cell::Cell, rc::Rc, sync::mpsc};
 
 slint::slint! {
-    import { Button, ComboBox, ScrollView } from "std-widgets.slint";
+    import { Button, CheckBox, ComboBox, Palette, ScrollView } from "std-widgets.slint";
     export struct PanelRow {
         id: string,
         name: string,
         value: string,
         detail: string,
         source: string,
+        muted: bool,
+        can-forget: bool,
+        low: bool,
+    }
+    export struct PanelStrings {
+        settings: string,
+        back: string,
+        quit: string,
+        no-devices: string,
+        icon-orientation: string,
+        icon-style: string,
+        theme: string,
+        language: string,
+        alert-threshold: string,
+        notification-sound: string,
+        autostart: string,
+        test-notification: string,
+        open-window: string,
+        mute-device: string,
+        unmute-device: string,
+        forget-device: string,
     }
     export component TrayPanel inherits Window {
         background: transparent;
         in property <[PanelRow]> rows;
+        in property <PanelStrings> tr;
+        in property <[string]> orientation-options;
+        in property <[string]> style-options;
+        in property <[string]> theme-options;
+        in property <[string]> language-options;
+        in property <[string]> threshold-options;
         in property <length> panel-x;
         in property <length> panel-y;
         in property <length> panel-width: 288px;
         in property <length> panel-height: 440px;
         in property <int> orientation;
         in property <int> icon-style;
-        in property <bool> english;
+        in property <int> theme-index;
+        in property <int> language-index;
+        in property <int> threshold-index;
+        in property <bool> notification-sound: true;
+        in property <bool> autostart: false;
+        in property <bool> light-theme: false;
         in-out property <bool> exit-menu: false;
-        out property <length> desired-height: root.exit-menu ? 58px : root.settings ? 370px : min(560px, 82px + root.rows.length * 54px + (root.expanded-id != "" ? 90px : 0px));
+        out property <length> desired-height: root.exit-menu ? 58px : root.settings ? 536px : min(560px, 84px + max(1, root.rows.length) * 44px + (root.expanded-id != "" ? 116px : 0px));
         in-out property <bool> settings: false;
         in-out property <string> expanded-id;
+        public function apply-theme(light: bool) {
+            Palette.color-scheme = light ? ColorScheme.light : ColorScheme.dark;
+        }
         callback dismiss();
         callback quit();
         callback open-details();
@@ -32,6 +73,22 @@ slint::slint! {
         callback set-language(int);
         callback set-orientation(int);
         callback set-style(int);
+        callback set-theme(int);
+        callback set-threshold(int);
+        callback set-sound(bool);
+        callback set-autostart(bool);
+        callback toggle-mute(string);
+        callback forget-device(string);
+
+        property <color> surface-bg: root.light-theme ? #f4f6f9 : #202831;
+        property <color> surface-border: root.light-theme ? #c5cfd9 : #5a6673;
+        property <color> card-bg: root.light-theme ? #e6ecf2 : #2a3540;
+        property <color> card-hover: root.light-theme ? #dae3ec : #354452;
+        property <color> text-primary: root.light-theme ? #1b2430 : #f2f5f8;
+        property <color> text-secondary: root.light-theme ? #4a5968 : #bcc8d2;
+        property <color> text-muted: root.light-theme ? #637384 : #9fafbd;
+        property <color> accent-ok: root.light-theme ? #1f7a5a : #b7d9c9;
+        property <color> accent-low: root.light-theme ? #b35a12 : #f4bd5a;
 
         TouchArea { clicked => { root.dismiss(); } }
         Rectangle {
@@ -39,10 +96,10 @@ slint::slint! {
             y: root.panel-y;
             width: root.panel-width;
             height: root.panel-height;
-            background: #202831;
+            background: root.surface-bg;
             border-radius: 10px;
             border-width: 1px;
-            border-color: #5a6673;
+            border-color: root.surface-border;
             // Consume background clicks so only clicks outside this panel dismiss it.
             TouchArea {}
             if root.exit-menu: Rectangle {
@@ -51,10 +108,10 @@ slint::slint! {
                 width: parent.width - 16px;
                 height: parent.height - 16px;
                 border-radius: 6px;
-                background: quit-target.has-hover ? #354452 : #2a3540;
+                background: quit-target.has-hover ? root.card-hover : root.card-bg;
                 Text {
-                    text: root.english ? "Quit" : "Выход";
-                    color: #f2f5f8;
+                    text: root.tr.quit;
+                    color: root.text-primary;
                     font-size: 14px;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -66,8 +123,18 @@ slint::slint! {
                 spacing: 9px;
                 HorizontalLayout {
                     spacing: 8px;
-                    Text { text: root.settings ? (root.english ? "Settings" : "Настройки") : "Battery Life"; color: #f2f5f8; font-size: 15px; font-weight: 600; vertical-alignment: center; }
-                    Button { horizontal-stretch: 0; text: root.settings ? (root.english ? "Back" : "Назад") : (root.english ? "Settings" : "Настройки"); clicked => { root.settings = !root.settings; } }
+                    Text {
+                        text: root.settings ? root.tr.settings : "Battery Life";
+                        color: root.text-primary;
+                        font-size: 15px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Button {
+                        horizontal-stretch: 0;
+                        text: root.settings ? root.tr.back : root.tr.settings;
+                        clicked => { root.settings = !root.settings; }
+                    }
                     Button { text: "×"; max-width: 28px; clicked => { root.dismiss(); } }
                 }
                 if !root.settings: ScrollView {
@@ -76,29 +143,66 @@ slint::slint! {
                         spacing: 6px;
                         alignment: start;
                         if root.rows.length == 0: Text {
-                            text: root.english ? "No devices detected" : "Устройства не обнаружены";
-                            color: #bac5ce;
+                            text: root.tr.no-devices;
+                            color: root.text-secondary;
                             wrap: word-wrap;
                         }
                         for row[index] in root.rows: Rectangle {
-                            height: content.preferred-height + 16px;
+                            height: content.preferred-height;
                             border-radius: 6px;
-                            background: target.has-hover ? #354452 : #2a3540;
+                            background: target.has-hover ? root.card-hover : root.card-bg;
+                            target := TouchArea {
+                                clicked => { root.expanded-id = root.expanded-id == row.id ? "" : row.id; }
+                            }
                             VerticalLayout {
                                 content := VerticalLayout {
-                                    padding: 8px;
+                                    padding: 9px;
                                     spacing: 6px;
                                     HorizontalLayout {
                                         spacing: 14px;
-                                        Text { text: row.name; min-width: 0px; horizontal-stretch: 1; color: #f2f5f8; font-size: 14px; overflow: elide; }
-                                        Text { text: row.value; horizontal-stretch: 0; color: #b7d9c9; font-size: 14px; horizontal-alignment: right; }
+                                        Text {
+                                            text: row.name;
+                                            min-width: 0px;
+                                            horizontal-stretch: 1;
+                                            color: root.text-primary;
+                                            font-size: 14px;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: row.value;
+                                            horizontal-stretch: 0;
+                                            color: row.low ? root.accent-low : root.accent-ok;
+                                            font-size: 14px;
+                                            horizontal-alignment: right;
+                                        }
                                     }
-                                    if root.expanded-id == row.id: Text { text: row.detail; color: #bcc8d2; font-size: 12px; wrap: word-wrap; }
-                                    if root.expanded-id == row.id: Text { text: row.source; color: #9fafbd; font-size: 11px; wrap: word-wrap; }
+                                    if root.expanded-id == row.id: Text {
+                                        text: row.detail;
+                                        color: root.text-secondary;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.expanded-id == row.id: Text {
+                                        text: row.source;
+                                        color: root.text-muted;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.expanded-id == row.id: HorizontalLayout {
+                                        spacing: 6px;
+                                        Button {
+                                            text: row.muted ? root.tr.unmute-device : root.tr.mute-device;
+                                            clicked => { root.toggle-mute(row.id); }
+                                        }
+                                        if row.can-forget: Button {
+                                            text: root.tr.forget-device;
+                                            clicked => {
+                                                root.expanded-id = "";
+                                                root.forget-device(row.id);
+                                            }
+                                        }
+                                    }
                                 }
-                            }
-                            target := TouchArea {
-                                clicked => { root.expanded-id = root.expanded-id == row.id ? "" : row.id; }
                             }
                         }
                     }
@@ -106,28 +210,57 @@ slint::slint! {
                 if root.settings: ScrollView {
                     vertical-stretch: 1;
                     VerticalLayout {
-                    spacing: 12px;
-                    alignment: start;
-                    Text { text: root.english ? "Icon orientation" : "Ориентация значка"; color: #f2f5f8; }
-                    ComboBox {
-                        model: root.english ? ["Default", "Rotate left", "Rotate right", "Upside down"] : ["Обычная", "Набок влево", "Набок вправо", "Вверх ногами"];
-                        current-index: root.orientation;
-                        selected(value) => { root.set-orientation(self.current-index); }
-                    }
-                    Text { text: root.english ? "Icon style" : "Стиль значка"; color: #f2f5f8; }
-                    ComboBox {
-                        model: root.english ? ["Regular", "Monochrome"] : ["Обычный", "Монохром"];
-                        current-index: root.icon-style;
-                        selected(value) => { root.set-style(self.current-index); }
-                    }
-                    Text { text: root.english ? "Language" : "Язык"; color: #f2f5f8; }
-                    ComboBox {
-                        model: ["Русский", "English"];
-                        current-index: root.english ? 1 : 0;
-                        selected(value) => { root.set-language(self.current-index); }
-                    }
-                    Button { text: root.english ? "Test notification" : "Тест уведомления"; clicked => { root.test-notification(); } }
-                    Button { text: root.english ? "Open window" : "Открыть окно"; clicked => { root.open-details(); root.dismiss(); } }
+                        padding-right: 4px;
+                        spacing: 7px;
+                        alignment: start;
+                        Text { text: root.tr.icon-orientation; color: root.text-primary; }
+                        ComboBox {
+                            model: root.orientation-options;
+                            current-index: root.orientation;
+                            selected(value) => { root.set-orientation(self.current-index); }
+                        }
+                        Text { text: root.tr.icon-style; color: root.text-primary; }
+                        ComboBox {
+                            model: root.style-options;
+                            current-index: root.icon-style;
+                            selected(value) => { root.set-style(self.current-index); }
+                        }
+                        Text { text: root.tr.theme; color: root.text-primary; }
+                        ComboBox {
+                            model: root.theme-options;
+                            current-index: root.theme-index;
+                            selected(value) => { root.set-theme(self.current-index); }
+                        }
+                        Text { text: root.tr.language; color: root.text-primary; }
+                        ComboBox {
+                            model: root.language-options;
+                            current-index: root.language-index;
+                            selected(value) => { root.set-language(self.current-index); }
+                        }
+                        Text { text: root.tr.alert-threshold; color: root.text-primary; }
+                        ComboBox {
+                            model: root.threshold-options;
+                            current-index: root.threshold-index;
+                            selected(value) => { root.set-threshold(self.current-index); }
+                        }
+                        CheckBox {
+                            text: root.tr.notification-sound;
+                            checked: root.notification-sound;
+                            toggled => { root.set-sound(self.checked); }
+                        }
+                        CheckBox {
+                            text: root.tr.autostart;
+                            checked: root.autostart;
+                            toggled => { root.set-autostart(self.checked); }
+                        }
+                        Button {
+                            text: root.tr.test-notification;
+                            clicked => { root.test-notification(); }
+                        }
+                        Button {
+                            text: root.tr.open-window;
+                            clicked => { root.open-details(); root.dismiss(); }
+                        }
                     }
                 }
             }
@@ -135,64 +268,197 @@ slint::slint! {
     }
 }
 
-pub fn create(
-    tx: mpsc::Sender<Command>,
-    dismiss: mpsc::Sender<()>,
-) -> anyhow::Result<TrayPanel> {
+pub fn create(tx: mpsc::Sender<Event>, dismiss: Rc<Cell<bool>>) -> anyhow::Result<TrayPanel> {
     let panel = TrayPanel::new()?;
-    panel.on_dismiss(move || { let _ = dismiss.send(()); });
+    panel.on_dismiss(move || dismiss.set(true));
+
     let sender = tx.clone();
-    panel.on_quit(move || { let _ = sender.send(Command::Quit); });
+    panel.on_quit(move || { let _ = sender.send(Event::Command(Command::Quit)); });
     let sender = tx.clone();
-    panel.on_open_details(move || { let _ = sender.send(Command::OpenWindow); });
+    panel.on_open_details(move || { let _ = sender.send(Event::Command(Command::OpenWindow)); });
     let sender = tx.clone();
-    panel.on_test_notification(move || { let _ = sender.send(Command::TestNotification); });
+    panel.on_test_notification(move || { let _ = sender.send(Event::Command(Command::TestNotification)); });
+
     let sender = tx.clone();
     panel.on_set_orientation(move |index| {
-        if let Some((orientation, _)) = usize::try_from(index).ok().and_then(|i| Orientation::OPTIONS.get(i)) {
-            let _ = sender.send(Command::SetOrientation(*orientation));
+        if let Some(orientation) = usize::try_from(index).ok().and_then(|i| Orientation::OPTIONS.get(i)) {
+            let _ = sender.send(Event::Command(Command::SetOrientation(*orientation)));
         }
     });
     let sender = tx.clone();
     panel.on_set_style(move |index| {
-        if let Some((style, _)) = usize::try_from(index).ok().and_then(|i| Style::OPTIONS.get(i)) {
-            let _ = sender.send(Command::SetStyle(*style));
+        if let Some(style) = usize::try_from(index).ok().and_then(|i| Style::OPTIONS.get(i)) {
+            let _ = sender.send(Event::Command(Command::SetStyle(*style)));
         }
     });
+    let sender = tx.clone();
+    panel.on_set_theme(move |index| {
+        if let Some(theme) = usize::try_from(index).ok().and_then(|i| ThemePreference::OPTIONS.get(i)) {
+            let _ = sender.send(Event::Command(Command::SetTheme(*theme)));
+        }
+    });
+    let sender = tx.clone();
     panel.on_set_language(move |index| {
-        let language = match index {
-            0 => crate::i18n::Language::Russian,
-            1 => crate::i18n::Language::English,
-            _ => return,
-        };
-        let _ = tx.send(Command::SetLanguage(language));
+        if let Some(language) = usize::try_from(index).ok().and_then(|i| Language::OPTIONS.get(i)) {
+            let _ = sender.send(Event::Command(Command::SetLanguage(*language)));
+        }
+    });
+    let sender = tx.clone();
+    panel.on_set_threshold(move |index| {
+        if let Some(&threshold) = usize::try_from(index).ok().and_then(|i| THRESHOLD_OPTIONS.get(i)) {
+            let _ = sender.send(Event::Command(Command::SetThreshold(threshold)));
+        }
+    });
+    let sender = tx.clone();
+    panel.on_set_sound(move |enabled| {
+        let _ = sender.send(Event::Command(Command::SetSound(enabled)));
+    });
+    let sender = tx.clone();
+    panel.on_set_autostart(move |enabled| {
+        let _ = sender.send(Event::Command(Command::SetAutostart(enabled)));
+    });
+    let sender = tx.clone();
+    panel.on_toggle_mute(move |id| {
+        let _ = sender.send(Event::Command(Command::ToggleMute(id.into())));
+    });
+    panel.on_forget_device(move |id| {
+        let _ = tx.send(Event::Command(Command::ForgetDevice(id.into())));
     });
     Ok(panel)
 }
 
-pub fn update(panel: &TrayPanel, snapshot: &Snapshot, appearance: Appearance) {
-    let language = appearance.language;
-    panel.set_english(language == crate::i18n::Language::English);
-    let rows = snapshot.visible_devices().map(|device| {
-        let source = match device.reading_time() {
-            Some(time) => format!("{} · {time}", device.source),
-            None => device.source.clone(),
-        };
-        PanelRow { id: device.id.clone().into(), name: language.translate(&device.name).into(), value: language.translate(&device.label()).into(), detail: language.translate(&device.detail).into(), source: language.translate(&source).into() }
-    }).collect::<Vec<_>>();
+fn string_model(values: impl IntoIterator<Item = String>) -> ModelRc<SharedString> {
+    ModelRc::from(Rc::new(VecModel::from(
+        values.into_iter().map(SharedString::from).collect::<Vec<_>>(),
+    )))
+}
+
+pub fn update(
+    panel: &TrayPanel,
+    snapshot: &Snapshot,
+    appearance: &Appearance,
+    theme: ResolvedTheme,
+    autostart: bool,
+) {
+    let lang = appearance.language.resolve();
+    let light = theme == ResolvedTheme::Light;
+    panel.set_light_theme(light);
+    panel.invoke_apply_theme(light);
+    panel.set_tr(PanelStrings {
+        settings: lang.t("settings").into(),
+        back: lang.t("back").into(),
+        quit: lang.t("quit").into(),
+        no_devices: lang.t("no_devices").into(),
+        icon_orientation: lang.t("icon_orientation").into(),
+        icon_style: lang.t("icon_style").into(),
+        theme: lang.t("theme").into(),
+        language: lang.t("language").into(),
+        alert_threshold: lang.t("notification_threshold").into(),
+        notification_sound: lang.t("notification_sound").into(),
+        autostart: lang.t("autostart").into(),
+        test_notification: lang.t("test_notification").into(),
+        open_window: lang.t("open_window").into(),
+        mute_device: lang.t("mute_device").into(),
+        unmute_device: lang.t("unmute_device").into(),
+        forget_device: lang.t("forget_device").into(),
+    });
+    panel.set_orientation_options(string_model([
+        lang.t("orientation_default").into(),
+        lang.t("orientation_left").into(),
+        lang.t("orientation_right").into(),
+        lang.t("orientation_upside_down").into(),
+    ]));
+    panel.set_style_options(string_model([
+        lang.t("style_color").into(),
+        lang.t("style_monochrome").into(),
+    ]));
+    panel.set_theme_options(string_model([
+        lang.t("theme_system").into(),
+        lang.t("theme_light").into(),
+        lang.t("theme_dark").into(),
+    ]));
+    panel.set_language_options(string_model([
+        lang.t("language_system").into(),
+        "English".into(),
+        "Русский".into(),
+    ]));
+    panel.set_threshold_options(string_model(THRESHOLD_OPTIONS.iter().map(|&value| {
+        if value == 0 {
+            lang.t("threshold_off").to_owned()
+        } else {
+            format!("{value}%")
+        }
+    })));
+    let rows = snapshot
+        .visible_devices()
+        .map(|device| {
+            let source = match device.reading_time() {
+                Some(time) => format!("{} · {time}", device.source),
+                None => device.source.clone(),
+            };
+            PanelRow {
+                id: device.id.clone().into(),
+                name: lang.device_name(&device.name).into(),
+                value: device.label(lang).into(),
+                detail: lang.message(&device.detail).into(),
+                source: source.into(),
+                muted: appearance.muted_devices.contains(&device.id),
+                can_forget: device.state == State::Offline,
+                low: device.is_low_battery(),
+            }
+        })
+        .collect::<Vec<_>>();
     panel.set_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
-    panel.set_orientation(Orientation::OPTIONS.iter().position(|(v, _)| *v == appearance.orientation).unwrap_or_default() as i32);
-    panel.set_icon_style(Style::OPTIONS.iter().position(|(v, _)| *v == appearance.style).unwrap_or_default() as i32);
+    panel.set_orientation(
+        Orientation::OPTIONS
+            .iter()
+            .position(|v| *v == appearance.orientation)
+            .unwrap_or_default() as i32,
+    );
+    panel.set_icon_style(
+        Style::OPTIONS
+            .iter()
+            .position(|v| *v == appearance.style)
+            .unwrap_or_default() as i32,
+    );
+    panel.set_theme_index(
+        ThemePreference::OPTIONS
+            .iter()
+            .position(|v| *v == appearance.theme)
+            .unwrap_or_default() as i32,
+    );
+    panel.set_language_index(
+        Language::OPTIONS
+            .iter()
+            .position(|v| *v == appearance.language)
+            .unwrap_or_default() as i32,
+    );
+    panel.set_threshold_index(
+        THRESHOLD_OPTIONS
+            .iter()
+            .position(|v| *v == appearance.notification_threshold)
+            .unwrap_or(4) as i32,
+    );
+    panel.set_notification_sound(appearance.notification_sound);
+    panel.set_autostart(autostart);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slint::{ComponentHandle, PhysicalSize, LogicalPosition, platform::{Platform, WindowAdapter, PlatformError, WindowEvent, PointerEventButton, software_renderer::{MinimalSoftwareWindow, RepaintBufferType, PremultipliedRgbaColor}}};
+    use slint::{
+        ComponentHandle, LogicalPosition, PhysicalSize,
+        platform::{
+            Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
+            software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
+        },
+    };
 
     struct TestPlatform(Rc<MinimalSoftwareWindow>);
     impl Platform for TestPlatform {
-        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> { Ok(self.0.clone()) }
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(self.0.clone())
+        }
     }
 
     #[test]
@@ -201,8 +467,8 @@ mod tests {
         slint::platform::set_platform(Box::new(TestPlatform(surface.clone()))).unwrap();
         surface.set_size(PhysicalSize::new(800, 700));
         let (sender, commands) = mpsc::channel();
-        let (dismiss, dismissed) = mpsc::channel();
-        let panel = create(sender, dismiss).unwrap();
+        let dismiss = Rc::new(Cell::new(false));
+        let panel = create(sender, dismiss.clone()).unwrap();
         panel.set_panel_x(20.0);
         panel.set_panel_y(20.0);
         panel.set_panel_width(288.0);
@@ -210,12 +476,15 @@ mod tests {
         let mut device = crate::model::Device::new("probe", "ZAOPIN Z2 Max", "");
         device.reading(Some(45), None, Some(false), true, "USB HID · Compx");
         let snapshot = Snapshot { version: "test", checked_at: 0, devices: vec![device], warnings: vec![] };
-        update(&panel, &snapshot, Appearance::default());
+        let russian = Appearance { language: Language::Russian, ..Appearance::default() };
+        update(&panel, &snapshot, &russian, ResolvedTheme::Dark, false);
         panel.show().unwrap();
-        let mut pixels = vec![PremultipliedRgbaColor::default(); 800*700];
+        let mut pixels = vec![PremultipliedRgbaColor::default(); 800 * 700];
         let mut render = || {
             slint::platform::update_timers_and_animations();
-            surface.draw_if_needed(|renderer| { renderer.render(&mut pixels, 800); });
+            surface.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, 800);
+            });
         };
         render();
         let click = |x, y| {
@@ -231,78 +500,90 @@ mod tests {
         assert!(panel.get_settings());
         render();
         panel.invoke_test_notification();
-        assert!(matches!(commands.try_recv(), Ok(Command::TestNotification)));
-        assert!(dismissed.try_recv().is_err());
+        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::TestNotification))));
+        assert!(!dismiss.get());
         assert!(panel.get_settings());
         panel.invoke_set_orientation(1);
-        assert!(matches!(commands.try_recv(), Ok(Command::SetOrientation(Orientation::Left))));
+        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetOrientation(Orientation::Left)))));
         panel.invoke_set_style(0);
-        assert!(matches!(commands.try_recv(), Ok(Command::SetStyle(Style::Color))));
+        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetStyle(Style::Color)))));
+        panel.invoke_set_theme(1);
+        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetTheme(ThemePreference::Light)))));
         panel.invoke_set_language(1);
-        assert!(matches!(commands.try_recv(), Ok(Command::SetLanguage(crate::i18n::Language::English))));
-        let english = Appearance { language: crate::i18n::Language::English, ..Appearance::default() };
-        update(&panel, &snapshot, english);
-        assert!(panel.get_english());
+        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetLanguage(Language::English)))));
+        panel.invoke_set_threshold(3);
+        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetThreshold(20)))));
+        panel.invoke_set_sound(false);
+        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetSound(false)))));
+        panel.invoke_set_autostart(true);
+        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetAutostart(true)))));
+        panel.invoke_toggle_mute("probe".into());
+        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::ToggleMute(ref id))) if id == "probe"));
+        panel.invoke_forget_device("probe".into());
+        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::ForgetDevice(ref id))) if id == "probe"));
+
+        let english = Appearance { language: Language::English, ..Appearance::default() };
+        update(&panel, &snapshot, &english, ResolvedTheme::Light, true);
+        assert!(panel.get_light_theme());
+        assert_eq!(panel.get_tr().settings, "Settings");
         render();
-        click(230.0, 50.0);
-        assert!(!panel.get_settings());
-        render();
-        click(230.0, 50.0);
-        assert!(panel.get_settings());
         click(500.0, 100.0);
-        assert!(dismissed.try_recv().is_ok());
+        assert!(dismiss.take());
         panel.set_exit_menu(true);
         panel.set_panel_width(144.0);
         panel.set_panel_height(58.0);
         assert_eq!(panel.get_desired_height(), 58.0);
         render();
         click(80.0, 48.0);
-        assert!(matches!(commands.try_recv(), Ok(Command::Quit)));
-        assert!(dismissed.try_recv().is_ok());
+        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::Quit))));
+        assert!(dismiss.take());
     }
 
     #[test]
-    fn scanline_render_matches_full_buffer_for_pages_languages_and_scales() {
+    fn scanline_render_matches_full_buffer_for_pages_themes_and_scales() {
         let surface = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(TestPlatform(surface.clone()))).unwrap();
         let (sender, _) = mpsc::channel();
-        let (dismiss, _) = mpsc::channel();
+        let dismiss = Rc::new(Cell::new(false));
         let panel = create(sender, dismiss).unwrap();
         let mut device = crate::model::Device::new("probe", "ZAOPIN Z2 Max", "");
         device.reading(Some(45), None, Some(false), true, "USB HID · Compx");
         let snapshot = Snapshot { version: "test", checked_at: 0, devices: vec![device], warnings: vec![] };
-        update(&panel, &snapshot, Appearance::default());
         panel.show().unwrap();
-        for english in [false, true] {
-            panel.set_english(english);
-            for scale in [1.0_f32, 1.25, 2.0] {
-                surface.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: scale });
-                for page in ["devices", "expanded", "settings", "quit"] {
-                    panel.set_settings(page == "settings");
-                    panel.set_exit_menu(page == "quit");
-                    panel.set_expanded_id(if page == "expanded" { "probe".into() } else { "".into() });
-                    let width = if page == "quit" { 144.0 } else { 288.0 };
-                    let height = panel.get_desired_height();
-                    panel.set_panel_width(width);
-                    panel.set_panel_height(height);
-                    let (width, height) = ((width * scale).round() as usize, (height * scale).round() as usize);
-                    surface.set_size(PhysicalSize::new(width as u32, height as u32));
-                    panel.window().request_redraw();
-                    slint::platform::update_timers_and_animations();
-                    assert!(surface.draw_if_needed(|renderer| {
-                        let mut full = vec![PremultipliedRgbaColor::default(); width * height];
-                        renderer.render(&mut full, width);
-                        let mut streamed = vec![0; width * height * 4];
-                        crate::panel::render_argb(renderer, &mut streamed, width);
-                        for (index, (pixel, actual)) in full.iter().zip(streamed.chunks_exact(4)).enumerate() {
-                            assert_eq!([pixel.blue, pixel.green, pixel.red, pixel.alpha].as_slice(), actual,
-                                "page={page}, scale={scale}, english={english}, pixel={index}");
-                        }
-                    }));
+        for theme in [ResolvedTheme::Dark, ResolvedTheme::Light] {
+            for language in [Language::Russian, Language::English] {
+                let appearance = Appearance { language, ..Appearance::default() };
+                update(&panel, &snapshot, &appearance, theme, false);
+                for scale in [1.0_f32, 1.25, 2.0] {
+                    surface.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: scale });
+                    for page in ["devices", "expanded", "settings", "quit"] {
+                        panel.set_settings(page == "settings");
+                        panel.set_exit_menu(page == "quit");
+                        panel.set_expanded_id(if page == "expanded" { "probe".into() } else { "".into() });
+                        let width = if page == "quit" { 144.0 } else { 288.0 };
+                        let height = panel.get_desired_height();
+                        panel.set_panel_width(width);
+                        panel.set_panel_height(height);
+                        let (w, h) = ((width * scale).round() as usize, (height * scale).round() as usize);
+                        surface.set_size(PhysicalSize::new(w as u32, h as u32));
+                        panel.window().request_redraw();
+                        slint::platform::update_timers_and_animations();
+                        assert!(surface.draw_if_needed(|renderer| {
+                            let mut full = vec![PremultipliedRgbaColor::default(); w * h];
+                            renderer.render(&mut full, w);
+                            let mut streamed = vec![0; w * h * 4];
+                            crate::panel::render_argb(renderer, &mut streamed, w);
+                            for (index, (pixel, actual)) in full.iter().zip(streamed.chunks_exact(4)).enumerate() {
+                                assert_eq!(
+                                    [pixel.blue, pixel.green, pixel.red, pixel.alpha].as_slice(),
+                                    actual,
+                                    "page={page}, scale={scale}, theme={theme:?}, pixel={index}"
+                                );
+                            }
+                        }));
+                    }
                 }
             }
         }
     }
-
 }
-

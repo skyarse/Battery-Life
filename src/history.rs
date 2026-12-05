@@ -1,11 +1,14 @@
-use crate::model::{Device, State};
+use crate::{i18n::normalize_level, model::{Device, State}};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     env, fs,
     io::ErrorKind,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(transparent)]
@@ -39,7 +42,10 @@ impl SavedReading {
 
     fn apply_to(&self, device: &mut Device) {
         device.percent = self.percent;
-        device.level.clone_from(&self.level);
+        device.level = self
+            .level
+            .as_deref()
+            .map(|lvl| normalize_level(lvl).map(str::to_owned).unwrap_or_else(|| lvl.to_owned()));
         device.approximate = self.approximate;
         device.source.clone_from(&self.source);
         device.updated_at = Some(self.updated_at);
@@ -73,6 +79,10 @@ impl DeviceHistory {
         save_json(path, self)
     }
 
+    pub fn forget(&mut self, id: &str) -> bool {
+        self.0.remove(id).is_some()
+    }
+
     pub fn update(&mut self, devices: &mut Vec<Device>) -> bool {
         for (id, reading) in &self.0 {
             if let Some(name) = reading.as_ref().and_then(|r| r.name.as_deref())
@@ -104,18 +114,18 @@ impl DeviceHistory {
                 State::Missing | State::Offline => {
                     if device.state == State::Missing {
                         device.state = State::Offline;
-                        device.detail = "Устройство отключено".into();
+                        device.detail = "Device disconnected".into();
                     }
                     if let Some(reading) = saved {
                         reading.apply_to(device);
-                        device.detail.push_str(". Показан последний известный заряд");
+                        device.detail.push_str(". Showing the last known charge");
                     }
                 }
                 State::Unavailable => {
                     if let Some(reading) = saved {
                         reading.apply_to(device);
                         device.state = State::Stale;
-                        device.detail = format!("Показан последний известный заряд. {}", device.detail);
+                        device.detail = format!("Showing the last known charge. {}", device.detail);
                     }
                 }
                 State::PermissionDenied | State::Stale => {}
@@ -128,11 +138,16 @@ impl DeviceHistory {
 pub fn save_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
     let dir = path.parent().expect("the state file has a parent directory");
     fs::create_dir_all(dir)?;
-    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-    let file = fs::File::create_new(&temporary)?;
-    let result = serde_json::to_writer(file, value)
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&temporary)?;
+    let result = serde_json::to_writer(&mut file, value)
         .map_err(anyhow::Error::from)
-        .and_then(|()| Ok(fs::rename(&temporary, path)?));
+        .and_then(|()| Ok(file.sync_all()?))
+        .and_then(|()| {
+            drop(file);
+            Ok(fs::rename(&temporary, path)?)
+        });
     if result.is_err() {
         let _ = fs::remove_file(temporary);
     }
@@ -142,7 +157,7 @@ pub fn save_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::expected;
+    use crate::{i18n::ResolvedLanguage, model::expected};
 
     #[test]
     fn disconnect_after_restart_restores_reading_and_hides_unseen_devices() -> anyhow::Result<()> {
@@ -166,7 +181,8 @@ mod tests {
         let mut devices = expected();
         assert!(!history.update(&mut devices));
         assert_eq!(devices[0].state, State::Offline);
-        assert_eq!(devices[0].label(), "отключено · ≈12%");
+        assert_eq!(devices[0].label(ResolvedLanguage::Russian), "отключено · ≈12%");
+        assert_eq!(devices[0].label(ResolvedLanguage::English), "disconnected · ≈12%");
         assert_eq!(devices[0].updated_at, Some(100));
         assert_eq!(devices[0].charging, None);
         assert!(!devices[0].is_low_battery());
@@ -184,34 +200,53 @@ mod tests {
         let mut devices = expected();
         devices[4].reading(None, None, Some(true), false, "USB HID");
         assert!(!history.update(&mut devices));
-        assert_eq!(devices[4].label(), "Заряжается");
+        assert_eq!(devices[4].label(ResolvedLanguage::Russian), "Заряжается");
 
         let mut devices = expected();
         devices[4].state = State::Unavailable;
         assert!(!history.update(&mut devices));
-        assert_eq!(devices[4].label(), "устарело · ≈60%");
+        assert_eq!(devices[4].label(ResolvedLanguage::Russian), "устарело · ≈60%");
 
         let mut devices = expected();
         devices[4].state = State::Offline;
         assert!(!history.update(&mut devices));
-        assert_eq!(devices[4].label(), "отключено · ≈60%");
+        assert_eq!(devices[4].label(ResolvedLanguage::Russian), "отключено · ≈60%");
 
         devices[4].reading(Some(80), None, Some(false), true, "USB HID");
         assert!(history.update(&mut devices));
-        assert_eq!(devices[4].label(), "≈80%");
+        assert_eq!(devices[4].label(ResolvedLanguage::Russian), "≈80%");
     }
 
     #[test]
-    fn detected_device_without_a_reading_can_go_offline() {
+    fn detected_device_without_a_reading_can_go_offline_and_be_forgotten() {
         let mut history = DeviceHistory::default();
         let mut devices = expected();
         devices[3].state = State::Unavailable;
         assert!(history.update(&mut devices));
-        assert_eq!(devices[3].label(), "Заряд недоступен");
+        assert_eq!(devices[3].label(ResolvedLanguage::Russian), "Заряд недоступен");
 
         let mut devices = expected();
         assert!(!history.update(&mut devices));
-        assert_eq!(devices[3].label(), "Отключено");
+        assert_eq!(devices[3].label(ResolvedLanguage::Russian), "Отключено");
         assert_eq!(devices[3].updated_at, None);
+
+        assert!(history.forget("ciy"));
+        assert!(!history.forget("ciy"));
+        let mut devices = expected();
+        assert!(!history.update(&mut devices));
+        assert_eq!(devices[3].state, State::Missing);
+    }
+
+    #[test]
+    fn legacy_russian_saved_levels_are_normalized_on_apply() {
+        let mut history: DeviceHistory = serde_json::from_str(
+            r#"{"8bitdo":{"percent":null,"level":"Средний","approximate":true,"source":"UPower","updated_at":42}}"#,
+        )
+        .unwrap();
+        let mut devices = expected();
+        history.update(&mut devices);
+        assert_eq!(devices[2].level.as_deref(), Some("Medium"));
+        assert_eq!(devices[2].label(ResolvedLanguage::English), "Medium · disconnected");
+        assert_eq!(devices[2].label(ResolvedLanguage::Russian), "Средний · отключено");
     }
 }
