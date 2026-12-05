@@ -1,36 +1,24 @@
 # Battery Life
 
-Wireless device battery levels in the KDE Plasma system tray on Wayland. Left-click the battery icon to open a compact popup panel and check for updated readings. Device names appear on the left, with charge levels or connection status on the right. Click a device row to expand its data source and last-reading time inside the panel.
+Monitor battery levels of wireless peripherals from the KDE Plasma system tray on Wayland. Built with Rust, Slint, and Wayland layer-shell.
 
-The **Настройки** (Settings) page contains **Открыть окно** (Open window), **Ориентация значка** (Icon orientation), and **Стиль значка** (Icon style). The Settings button is next to the panel title. A Language selector offers Russian and English. Orientation, style, and language preferences are saved between sessions. Use `--window` to open the details window at startup.
+![Battery Life tray popup](docs/panel-preview.png)
 
-The panel closes when you click outside it, press Escape, or use its close button. A right-click on the tray icon opens a matching compact menu containing only Quit.
-
-Devices are checked automatically every 30 seconds. Battery Life supports dedicated protocols for the receivers listed below and discovers other wireless peripherals that expose battery information through BlueZ or UPower.
-
-Only devices detected at least once appear in the list. Disconnected devices retain their last known charge, marked as disconnected. If a receiver is present but the device does not respond, the saved reading is marked as stale. History persists in `$XDG_STATE_HOME/battery-life/devices.json`, which defaults to `~/.local/state/battery-life/devices.json`.
-
-Tray warnings appear at 15% or below, or when a device reports a low or critical level. These levels also trigger desktop notifications, which start at 25% or below for percentage readings. While Battery Life is running, automatic notifications for each device are at least one hour apart, even when the charge rises above 25% or charging starts and stops.
-
-Low-battery and test notifications use the bundled Warm signal. Playback follows desktop notification volume and Do Not Disturb settings; the sound is not played separately by Battery Life.
-
-Settings includes **Тест уведомления** (Test notification), which sends a localized test notification with the same sound request, even when no devices are connected. Testing does not change the low-battery reminder timer.
-
-## Running on Fedora KDE
+## Quick start (Fedora KDE / Linux x86_64)
 
 1. Download **Battery-Life-x86_64.AppImage** from the [latest release](https://github.com/skyarse/Battery-Life/releases/latest).
-2. Run the commands below in the directory containing the AppImage. Expand Plasma's system tray if the icon is hidden.
+2. Make it executable and run it (expand Plasma's system tray if the icon is hidden):
 
 ```sh
 chmod +x Battery-Life-x86_64.AppImage
 ./Battery-Life-x86_64.AppImage
 ```
 
-If FUSE is unavailable, use `./Battery-Life-x86_64.AppImage --appimage-extract-and-run`.
+If FUSE is unavailable, run `./Battery-Life-x86_64.AppImage --appimage-extract-and-run`.
 
-### Receiver permissions
+### Receiver permissions (udev)
 
-If Battery Life reports that access permissions are required, install the udev rules once for the active local user. Then reconnect the USB receiver or the Bluetooth controller.
+If Battery Life reports that access permissions are required for a USB receiver or Bluetooth controller, install the udev rules once for your local session and reconnect the device:
 
 ```sh
 ./Battery-Life-x86_64.AppImage --print-udev-rules > 70-battery-life.rules
@@ -38,34 +26,34 @@ sudo install -m 0644 70-battery-life.rules /etc/udev/rules.d/70-battery-life.rul
 sudo udevadm control --reload-rules
 ```
 
-Run Battery Life as your regular user. The `--diagnose` option prints device status and HID interfaces without serial numbers or Bluetooth MAC addresses.
+Run Battery Life as your regular user. Use `--diagnose` for headless device and HID diagnostics (serial numbers and Bluetooth MAC addresses are excluded), or `--window` to open the details window at startup.
 
-### Updates with Gear Lever
+### Updating
 
-AppImages from v0.1.13 onward include GitHub Releases update information. Add the AppImage to Gear Lever to check for newer versions. If you use an older build, replace it with a current AppImage once to enable this.
+AppImages from v0.1.13 onward include `.zsync` GitHub Releases update metadata for AppImage managers such as Gear Lever. Settings and device history are preserved across updates under `$XDG_STATE_HOME/battery-life/` (`~/.local/state/battery-life/`).
 
-## Devices
+## Features
+
+- **System tray popup & details window:** Left-click the tray icon to view devices and expand individual rows for reading source, timestamp, per-device alert mute, or removal of disconnected devices. Right-click opens a compact Quit menu.
+- **Multi-level tray icon:** Reflects the lowest charge among active non-charging devices (full, high, medium, low) with configurable orientation and monochrome/color styles.
+- **Automatic polling & history:** Checks devices in the background every 30 seconds and remembers the last known reading when a device disconnects or does not respond.
+- **Configurable low-battery alerts:** Choose the alert threshold (`Off`, `10%`–`40%`, default `25%`), toggle the bundled Warm notification sound, mute individual devices, or trigger a test notification from **Settings**. Automatic reminders are spaced at least one hour apart per device.
+- **Themes, localization & autostart:** Supports `System`, `Light`, and `Dark` themes, `System` / `English` / `Русский` language selection (auto-detected with English fallback, applied without restart), and a **Start on login** toggle.
+
+## Supported devices
+
+Battery Life discovers wireless peripherals exposed through Linux `power_supply`, BlueZ, and UPower, and includes read-only HID protocols for receivers that do not report battery levels to the OS:
 
 | Device | Battery source |
 | --- | --- |
-| ZAOPIN Z2 Max | Compx 2.4 GHz receiver. Protocol support is based on published documentation and receiver diagnostics. |
-| Logitech G304 | LIGHTSPEED HID++. The reported percentage is approximate. |
-| 8BitDo Pro 2 | Bluetooth in X mode. Uses system battery information or levels from compatible Xbox HID reports. |
-| CIY Tester 68 | System battery information only. Battery queries through its 2.4 GHz receiver have not been confirmed. |
-| MCHOSE V9 PRO | The 2.4 GHz receiver reports approximate levels in 10% steps. When a cable is connected, Battery Life displays the charging state. |
+| ZAOPIN Z2 Max | Compx 2.4 GHz receiver. |
+| Logitech G304 | LIGHTSPEED HID++ (`0x1000` / `0x1004`). |
+| 8BitDo Pro 2 | System battery info over Bluetooth in X mode, with passive Xbox HID fallback. |
+| CIY Tester 68 | System battery info only (2.4 GHz query protocol unconfirmed). |
+| MCHOSE V9 PRO | 2.4 GHz receiver (10% steps and cable charging state). |
 
-Implementation details and references are available in the [protocol notes](docs/PROTOCOLS.md).
+Protocol notes and references are documented in [docs/PROTOCOLS.md](docs/PROTOCOLS.md).
 
-## Building
+## License
 
-Local builds on Fedora require Rust, a linker, `pkgconf-pkg-config`, and `fontconfig-devel`. The Slint window uses Wayland. Plasma renders the tray menu through StatusNotifierItem and `ksni`.
-
-```sh
-cargo test --locked
-cargo run --locked -- --diagnose
-cargo run --locked
-```
-
-GitHub Actions builds and smoke-tests the x86_64 AppImage. A successful release build on `main` assigns the next patch version from the latest stable release, builds the AppImage with that version, and publishes it with a checksum and `.zsync` update metadata. Repeating the same published commit keeps its existing release version.
-
-For a new release, update the English notes in `docs/releases/next.md` on `dev`, validate the changes, and merge `dev` into `main` with a merge commit. CI prepares the application version and versioned release notes in its build checkout; no manual version bump or tag is needed. Group release notes under **Added**, **Changed**, **Fixed**, and **Removed**, using the sections that apply. The release workflow publishes these notes and synchronizes the descriptions of existing versioned release notes.
+Licensed under **AGPL-3.0-only** — see [LICENSE](LICENSE) for the full text. Bundled tray icons and the notification audio clip (`packaging/sounds/low-battery.wav`) are project assets distributed under the same license; protocol references are credited in [docs/PROTOCOLS.md](docs/PROTOCOLS.md).

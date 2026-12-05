@@ -2,12 +2,16 @@ name: Build AppImage
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   appimage:
@@ -26,6 +30,17 @@ jobs:
           sudo apt-get install -y --no-install-recommends desktop-file-utils libfontconfig1-dev squashfs-tools zsync
           rustup toolchain install 1.99.1 --profile minimal
           rustup default 1.99.1
+      - name: Cache Cargo dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-1.99.1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-1.99.1-
       - name: Prepare release version
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
@@ -86,7 +101,11 @@ jobs:
           chmod +x "$RUNNER_TEMP/appimagetool"
           mkdir -p dist
           version=$(target/release/battery-life --version)
-          test -s "docs/releases/v$version.md"
+          if [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ "${GITHUB_REF:-}" = "refs/heads/main" ]; then
+            test -s "docs/releases/v$version.md"
+          else
+            test -s "docs/releases/next.md"
+          fi
           mkdir -p dist/release-notes
           cp docs/releases/v*.md dist/release-notes/
           appimage=dist/Battery-Life-x86_64.AppImage
@@ -123,7 +142,7 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: release-${{ needs.appimage.outputs.tag }}
+      group: release-main
       cancel-in-progress: false
     steps:
       - name: Download tested AppImage
