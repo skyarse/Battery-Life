@@ -59,8 +59,9 @@ slint::slint! {
         in property <bool> notification-sound: true;
         in property <bool> autostart: false;
         in property <bool> light-theme: false;
+        in property <string> app-version;
         in-out property <bool> exit-menu: false;
-        out property <length> desired-height: root.exit-menu ? 58px : root.settings ? 536px : min(560px, 84px + max(1, root.rows.length) * 44px + (root.expanded-id != "" ? 116px : 0px));
+        out property <length> desired-height: root.exit-menu ? 58px : root.settings ? 556px : min(560px, 102px + max(1, root.rows.length) * 44px + (root.expanded-id != "" ? 116px : 0px));
         in-out property <bool> settings: false;
         in-out property <string> expanded-id;
         public function apply-theme(light: bool) {
@@ -263,6 +264,12 @@ slint::slint! {
                         }
                     }
                 }
+                Text {
+                    text: root.app-version;
+                    color: root.text-muted;
+                    font-size: 11px;
+                    horizontal-alignment: right;
+                }
             }
         }
     }
@@ -270,6 +277,7 @@ slint::slint! {
 
 pub fn create(tx: mpsc::Sender<Event>, dismiss: Rc<Cell<bool>>) -> anyhow::Result<TrayPanel> {
     let panel = TrayPanel::new()?;
+    panel.set_app_version(format!("v{}", env!("CARGO_PKG_VERSION")).into());
     panel.on_dismiss(move || dismiss.set(true));
 
     let sender = tx.clone();
@@ -344,6 +352,7 @@ pub fn update(
     let light = theme == ResolvedTheme::Light;
     panel.set_light_theme(light);
     panel.invoke_apply_theme(light);
+    panel.set_app_version(format!("v{}", snapshot.version).into());
     panel.set_tr(PanelStrings {
         settings: lang.t("settings").into(),
         back: lang.t("back").into(),
@@ -526,6 +535,7 @@ mod tests {
         update(&panel, &snapshot, &english, ResolvedTheme::Light, true);
         assert!(panel.get_light_theme());
         assert_eq!(panel.get_tr().settings, "Settings");
+        assert_eq!(panel.get_app_version(), "vtest");
         render();
         click(500.0, 100.0);
         assert!(dismiss.take());
