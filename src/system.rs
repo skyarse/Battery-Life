@@ -23,14 +23,14 @@ fn uint(props: &Properties, key: &str) -> Option<u32> {
 }
 
 pub fn scan(rows: &mut Vec<Device>, warnings: &mut Vec<String>) {
-    sysfs(rows);
+    let sysfs_entries = sysfs(rows);
     let connection = Builder::system().and_then(|b| b.method_timeout(Duration::from_secs(3)).build());
     match connection {
         Ok(c) => {
             if let Err(e) = bluez(&c, rows) {
                 warnings.push(format!("BlueZ: {e}"));
             }
-            if let Err(e) = upower(&c, rows) {
+            if let Err(e) = upower(&c, rows, &sysfs_entries) {
                 warnings.push(format!("UPower: {e}"));
             }
         }
@@ -77,7 +77,7 @@ fn bluez(c: &Connection, rows: &mut Vec<Device>) -> Result<()> {
     Ok(())
 }
 
-fn upower(c: &Connection, rows: &mut Vec<Device>) -> Result<()> {
+fn upower(c: &Connection, rows: &mut Vec<Device>, sysfs_entries: &HashMap<String, String>) -> Result<()> {
     let root = Proxy::new(c, "org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower")?;
     let paths: Vec<OwnedObjectPath> = root.call("EnumerateDevices", &())?;
     for path in paths {
@@ -125,17 +125,7 @@ fn upower(c: &Connection, rows: &mut Vec<Device>) -> Result<()> {
             let serial = text(&props, "Serial");
             let native = text(&props, "NativePath");
             let native_name = native.rsplit('/').next().unwrap_or_default();
-            let native_address = extract_hid_address(native_name);
-            let id = bluetooth_id(&serial)
-                .or_else(|| bluetooth_id(native_address))
-                .unwrap_or_else(|| {
-                    let identity = if serial.is_empty() {
-                        path.as_str().to_owned()
-                    } else {
-                        format!("{name}:{serial}")
-                    };
-                    detected_id("upower", &identity)
-                });
+            let id = resolve_upower_id(native_name, path.as_str(), name, &serial, sysfs_entries);
             let name = if name.is_empty() || bluetooth_id(name).is_some() {
                 "Wireless device"
             } else {
@@ -163,19 +153,19 @@ fn upower(c: &Connection, rows: &mut Vec<Device>) -> Result<()> {
     Ok(())
 }
 
+fn is_generic_name(name: &str) -> bool {
+    matches!(name, "" | "Wireless device" | "Bluetooth device")
+}
+
 fn system_device<'a>(rows: &'a mut Vec<Device>, id: &str, name: &str) -> &'a mut Device {
     if let Some(index) = rows.iter().position(|row| row.id == id) {
+        if is_generic_name(&rows[index].name) && !is_generic_name(name) {
+            rows[index].name = name.into();
+        }
         return &mut rows[index];
     }
     rows.push(Device::new(id, name, ""));
     rows.last_mut().expect("just inserted a device")
-}
-
-fn extract_hid_address(name: &str) -> &str {
-    name.strip_prefix("hid-")
-        .and_then(|s| s.strip_suffix("-battery"))
-        .or_else(|| name.strip_prefix("dev_"))
-        .unwrap_or(name)
 }
 
 fn bluetooth_id(address: &str) -> Option<String> {
@@ -189,6 +179,72 @@ fn bluetooth_id(address: &str) -> Option<String> {
         canonical.push_str(&part.to_ascii_lowercase());
     }
     parts.next().is_none().then(|| detected_id("bluetooth", &canonical))
+}
+
+fn find_bluetooth_id(text: &str) -> Option<String> {
+    if let Some(id) = bluetooth_id(text) {
+        return Some(id);
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() < 17 {
+        return None;
+    }
+    for start in 0..=bytes.len() - 17 {
+        if start > 0 && bytes[start - 1].is_ascii_hexdigit() {
+            continue;
+        }
+        if start + 17 < bytes.len() && bytes[start + 17].is_ascii_hexdigit() {
+            continue;
+        }
+        let candidate = &bytes[start..start + 17];
+        let sep = candidate[2];
+        if !matches!(sep, b':' | b'_') {
+            continue;
+        }
+        let valid = candidate.iter().enumerate().all(|(idx, byte)| {
+            if idx % 3 == 2 {
+                *byte == sep
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        });
+        if valid && let Ok(slice) = std::str::from_utf8(candidate) {
+            return bluetooth_id(slice);
+        }
+    }
+    None
+}
+
+fn resolve_sysfs_id(entry_name: &str, name: &str, serial: &str) -> String {
+    find_bluetooth_id(serial)
+        .or_else(|| find_bluetooth_id(entry_name))
+        .unwrap_or_else(|| {
+            if !serial.is_empty() {
+                detected_id("upower", &format!("{name}:{serial}"))
+            } else {
+                detected_id("sysfs", entry_name)
+            }
+        })
+}
+
+fn resolve_upower_id(
+    native_name: &str,
+    path: &str,
+    name: &str,
+    serial: &str,
+    sysfs_entries: &HashMap<String, String>,
+) -> String {
+    find_bluetooth_id(serial)
+        .or_else(|| find_bluetooth_id(native_name))
+        .or_else(|| sysfs_entries.get(native_name).cloned())
+        .unwrap_or_else(|| {
+            let identity = if serial.is_empty() {
+                path.to_owned()
+            } else {
+                format!("{name}:{serial}")
+            };
+            detected_id("upower", &identity)
+        })
 }
 
 fn detected_id(source: &str, identity: &str) -> String {
@@ -222,8 +278,9 @@ fn sysfs_reading(capacity: &str, capacity_level: &str) -> (Option<u8>, Option<&'
     (None, level)
 }
 
-fn sysfs(rows: &mut Vec<Device>) {
-    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else { return; };
+fn sysfs(rows: &mut Vec<Device>) -> HashMap<String, String> {
+    let mut seen = HashMap::new();
+    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else { return seen; };
     for entry in entries.flatten() {
         let p = entry.path();
         if read(&p, "present") == "0" {
@@ -243,6 +300,7 @@ fn sysfs(rows: &mut Vec<Device>) {
         };
         if let Some(id) = identify(trimmed_name) {
             let Some(row) = rows.iter_mut().find(|r| r.id == id) else { continue; };
+            seen.insert(entry_name, id.to_owned());
             row.reading(
                 percent,
                 level.map(str::to_owned),
@@ -251,8 +309,9 @@ fn sysfs(rows: &mut Vec<Device>) {
                 "Linux power_supply",
             );
         } else if read(&p, "scope") == "Device" {
-            let id = bluetooth_id(extract_hid_address(&entry_name))
-                .unwrap_or_else(|| detected_id("sysfs", &entry_name));
+            let serial = read(&p, "serial_number");
+            let id = resolve_sysfs_id(&entry_name, trimmed_name, &serial);
+            seen.insert(entry_name, id.clone());
             let name = if trimmed_name.is_empty() || bluetooth_id(trimmed_name).is_some() {
                 "Wireless device"
             } else {
@@ -268,6 +327,7 @@ fn sysfs(rows: &mut Vec<Device>) {
             );
         }
     }
+    seen
 }
 
 #[cfg(test)]
@@ -284,11 +344,57 @@ mod tests {
 
     #[test]
     fn bluetooth_address_deduplicates_across_sysfs_bluez_and_upower() {
-        let a = bluetooth_id("AA:BB:CC:DD:EE:FF");
-        let b = bluetooth_id(extract_hid_address("hid-aa:bb:cc:dd:ee:ff-battery"));
-        let c = bluetooth_id(extract_hid_address("dev_AA_BB_CC_DD_EE_FF"));
-        assert!(a.is_some());
-        assert_eq!(a, b);
-        assert_eq!(b, c);
+        let expected = bluetooth_id("AA:BB:CC:DD:EE:FF");
+        assert!(expected.is_some());
+        for sample in [
+            "hid-aa:bb:cc:dd:ee:ff-battery",
+            "ps-controller-battery-aa:bb:cc:dd:ee:ff",
+            "sony_controller_battery_aa:bb:cc:dd:ee:ff",
+            "nintendo_switch_controller_battery_aa:bb:cc:dd:ee:ff",
+            "dev_AA_BB_CC_DD_EE_FF",
+        ] {
+            assert_eq!(find_bluetooth_id(sample), expected, "sample={sample}");
+        }
+        assert_eq!(find_bluetooth_id("hidpp_battery_0"), None);
+        assert_eq!(find_bluetooth_id("fff_aa:bb:cc:dd:ee:ff_00"), expected);
+        assert_eq!(find_bluetooth_id("aaa:bb:cc:dd:ee:ff"), None);
+    }
+
+    #[test]
+    fn non_bluetooth_power_supply_devices_deduplicate_between_sysfs_and_upower() {
+        let mut sysfs_entries = HashMap::new();
+        let sysfs_id = resolve_sysfs_id("hidpp_battery_0", "Logitech MX Master 3S", "");
+        sysfs_entries.insert("hidpp_battery_0".into(), sysfs_id.clone());
+
+        let upower_id = resolve_upower_id(
+            "hidpp_battery_0",
+            "/org/freedesktop/UPower/devices/mouse_hidpp_battery_0",
+            "Logitech MX Master 3S",
+            "ABC12345",
+            &sysfs_entries,
+        );
+        assert_eq!(sysfs_id, upower_id);
+
+        let serial_sysfs_id = resolve_sysfs_id("wacom_battery_0", "Wacom Intuos", "SER-999");
+        let serial_upower_id = resolve_upower_id(
+            "wacom_battery_1",
+            "/org/freedesktop/UPower/devices/tablet_wacom_battery_1",
+            "Wacom Intuos",
+            "SER-999",
+            &HashMap::new(),
+        );
+        assert_eq!(serial_sysfs_id, serial_upower_id);
+    }
+
+    #[test]
+    fn generic_placeholder_name_is_upgraded_when_real_name_arrives() {
+        let mut rows = Vec::new();
+        system_device(&mut rows, "auto-sysfs-1", "Wireless device");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "Wireless device");
+
+        system_device(&mut rows, "auto-sysfs-1", "Logitech MX Master 3S");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "Logitech MX Master 3S");
     }
 }
