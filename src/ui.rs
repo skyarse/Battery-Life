@@ -48,6 +48,7 @@ slint::slint! {
         in property <[DeviceRow]> rows;
         in property <WindowStrings> tr;
         in property <bool> light-theme: false;
+        in property <string> app-version;
         in property <string> status;
         callback refresh();
         callback forget-device(string);
@@ -67,7 +68,17 @@ slint::slint! {
         VerticalLayout {
             padding: 20px;
             spacing: 12px;
-            Text { text: "Battery Life"; color: root.text-primary; font-size: 26px; font-weight: 700; }
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+                Text { text: "Battery Life"; color: root.text-primary; font-size: 26px; font-weight: 700; }
+                Text {
+                    text: root.app-version;
+                    color: root.text-muted;
+                    font-size: 13px;
+                    vertical-alignment: bottom;
+                }
+            }
             Text { text: root.tr.subtitle; color: root.text-secondary; font-size: 14px; }
             ScrollView {
                 vertical-stretch: 1;
@@ -169,6 +180,7 @@ fn update(window: &DetailsWindow, shared: &Arc<Mutex<WindowState>>) {
     let light = state.theme == ResolvedTheme::Light;
     window.set_light_theme(light);
     window.invoke_apply_theme(light);
+    window.set_app_version(format!("v{}", state.snapshot.version).into());
     window.set_tr(WindowStrings {
         subtitle: lang.t("app_subtitle").into(),
         no_devices: lang.t("no_devices").into(),
