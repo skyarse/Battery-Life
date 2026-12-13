@@ -66,6 +66,88 @@ pub fn state_path() -> Option<PathBuf> {
     Some(base.join("battery-life/devices.json"))
 }
 
+pub fn samples_path() -> Option<PathBuf> {
+    state_path().map(|path| path.with_file_name("samples.json"))
+}
+
+const MAX_SAMPLES_PER_DEVICE: usize = 512;
+const MAX_SAMPLE_AGE_SECS: u64 = 30 * 24 * 60 * 60;
+const PERIODIC_SAMPLE_INTERVAL_SECS: u64 = 30 * 60;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Sample {
+    pub ts: u64,
+    pub percent: Option<u8>,
+    pub charging: Option<bool>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct SampleHistory(BTreeMap<String, Vec<Sample>>);
+
+impl SampleHistory {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        match fs::File::open(path) {
+            Ok(file) => Ok(serde_json::from_reader(file)?),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        save_json(path, self)
+    }
+
+    pub fn samples_for(&self, id: &str) -> &[Sample] {
+        self.0.get(id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn forget(&mut self, id: &str) -> bool {
+        self.0.remove(id).is_some()
+    }
+
+    pub fn record(&mut self, devices: &[Device], now: u64) -> bool {
+        let cutoff = now.saturating_sub(MAX_SAMPLE_AGE_SECS);
+        let mut changed = false;
+        for device in devices {
+            if device.state != State::Ready {
+                continue;
+            }
+            if device.percent.is_none() && device.charging != Some(true) {
+                continue;
+            }
+            let ts = device.updated_at.unwrap_or(now);
+            let entries = self.0.entry(device.id.clone()).or_default();
+            let before_prune = entries.len();
+            entries.retain(|sample| sample.ts >= cutoff);
+            if entries.len() != before_prune {
+                changed = true;
+            }
+            let should_push = match entries.last() {
+                None => true,
+                Some(last) => {
+                    last.percent != device.percent
+                        || last.charging != device.charging
+                        || ts.saturating_sub(last.ts) >= PERIODIC_SAMPLE_INTERVAL_SECS
+                }
+            };
+            if should_push {
+                entries.push(Sample {
+                    ts,
+                    percent: device.percent,
+                    charging: device.charging,
+                });
+                if entries.len() > MAX_SAMPLES_PER_DEVICE {
+                    let excess = entries.len() - MAX_SAMPLES_PER_DEVICE;
+                    entries.drain(..excess);
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
 impl DeviceHistory {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         match fs::File::open(path) {
@@ -248,5 +330,65 @@ mod tests {
         assert_eq!(devices[2].level.as_deref(), Some("Medium"));
         assert_eq!(devices[2].label(ResolvedLanguage::English), "Medium · disconnected");
         assert_eq!(devices[2].label(ResolvedLanguage::Russian), "Средний · отключено");
+    }
+
+    #[test]
+    fn sample_history_throttles_prunes_caps_and_persists() -> anyhow::Result<()> {
+        let mut samples = SampleHistory::default();
+        let mut dev = Device::new("zaopin", "ZAOPIN Z2 Max", "");
+        let t0 = 1_700_000_000;
+
+        dev.reading(Some(80), None, Some(false), false, "USB HID");
+        dev.updated_at = Some(t0);
+        assert!(samples.record(std::slice::from_ref(&dev), t0));
+        assert_eq!(samples.samples_for("zaopin").len(), 1);
+
+        // Same reading within 30 min does not write a duplicate sample.
+        dev.updated_at = Some(t0 + 60);
+        assert!(!samples.record(std::slice::from_ref(&dev), t0 + 60));
+        assert_eq!(samples.samples_for("zaopin").len(), 1);
+
+        // Periodic heartbeat after 30 min records a sample.
+        dev.updated_at = Some(t0 + PERIODIC_SAMPLE_INTERVAL_SECS);
+        assert!(samples.record(std::slice::from_ref(&dev), t0 + PERIODIC_SAMPLE_INTERVAL_SECS));
+        assert_eq!(samples.samples_for("zaopin").len(), 2);
+
+        // Immediate percent or charging change records immediately.
+        dev.reading(Some(79), None, Some(false), false, "USB HID");
+        dev.updated_at = Some(t0 + PERIODIC_SAMPLE_INTERVAL_SECS + 30);
+        assert!(samples.record(std::slice::from_ref(&dev), t0 + PERIODIC_SAMPLE_INTERVAL_SECS + 30));
+        assert_eq!(samples.samples_for("zaopin").len(), 3);
+
+        // Samples older than 30 days are pruned on subsequent records.
+        let future = t0 + MAX_SAMPLE_AGE_SECS + 10_000;
+        dev.reading(Some(75), None, Some(false), false, "USB HID");
+        dev.updated_at = Some(future);
+        assert!(samples.record(std::slice::from_ref(&dev), future));
+        assert_eq!(samples.samples_for("zaopin").len(), 1);
+        assert_eq!(samples.samples_for("zaopin")[0].ts, future);
+
+        // Cap ring buffer size.
+        for i in 1..=(MAX_SAMPLES_PER_DEVICE + 20) {
+            let ts = future + (i as u64) * PERIODIC_SAMPLE_INTERVAL_SECS;
+            dev.updated_at = Some(ts);
+            samples.record(std::slice::from_ref(&dev), ts);
+        }
+        assert_eq!(samples.samples_for("zaopin").len(), MAX_SAMPLES_PER_DEVICE);
+
+        // Persistence round-trip and forget.
+        let dir = env::temp_dir().join(format!(
+            "battery-life-samples-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::create_dir(&dir)?;
+        let path = dir.join("samples.json");
+        samples.save(&path)?;
+        let mut reloaded = SampleHistory::load(&path)?;
+        fs::remove_dir_all(dir)?;
+        assert_eq!(reloaded.samples_for("zaopin").len(), MAX_SAMPLES_PER_DEVICE);
+        assert!(reloaded.forget("zaopin"));
+        assert!(reloaded.samples_for("zaopin").is_empty());
+        Ok(())
     }
 }

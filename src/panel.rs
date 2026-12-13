@@ -1,5 +1,12 @@
-use crate::{Command, Event, Snapshot, panel_ui, theme::ResolvedTheme, tray_icon::Appearance};
+use crate::{
+    Command, Event, Snapshot,
+    analytics::DeviceAnalytics,
+    panel_ui,
+    theme::ResolvedTheme,
+    tray_icon::Appearance,
+};
 use anyhow::{Context, Result};
+use std::collections::BTreeMap;
 use slint::{
     ComponentHandle, LogicalPosition, PhysicalSize,
     platform::{
@@ -48,7 +55,7 @@ use wayland_client::{
 pub enum Message {
     Toggle(i32, i32),
     ContextMenu(i32, i32),
-    Update(Snapshot, Appearance, ResolvedTheme, bool),
+    Update(Snapshot, Appearance, BTreeMap<String, DeviceAnalytics>, ResolvedTheme, bool),
     Quit,
 }
 
@@ -216,8 +223,8 @@ impl State {
                 self.should_quit = true;
                 Ok(())
             }
-            Message::Update(snapshot, appearance, theme, autostart) => {
-                panel_ui::update(&self.ui, &snapshot, &appearance, theme, autostart);
+            Message::Update(snapshot, appearance, analytics, theme, autostart) => {
+                panel_ui::update(&self.ui, &snapshot, &appearance, &analytics, theme, autostart);
                 Ok(())
             }
             Message::ContextMenu(x, y) => {

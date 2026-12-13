@@ -86,5 +86,11 @@
   "detail_incomplete_write": "Incomplete query write: {written}/{expected}",
   "detail_protocol_unimplemented": "Protocol not implemented",
   "warn_system_dbus": "System D-Bus unavailable",
-  "warn_save_history": "Could not save battery history"
+  "warn_save_history": "Could not save battery history",
+  "warn_save_samples": "Could not save charge history",
+  "eta_minutes": "~{value} min",
+  "eta_hours": "~{value} h",
+  "eta_days": "~{value} d",
+  "eta_remaining": "Estimated remaining: {eta}",
+  "last_charged": "Last charged: {time}"
 }

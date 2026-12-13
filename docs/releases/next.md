@@ -1,19 +1,10 @@
 ### Added
 
-- Configurable polling intervals (`15 s`, `30 s`, `1 min`, `5 min`) and live D-Bus refresh triggers for UPower, BlueZ, and resume from sleep.
-- Device hiding (with a restore control in Settings and the details window) and custom device renaming in the details window.
-- A Refresh button in the tray popup header and per-device mute/hide actions in the details window.
-- Automated `cargo clippy` checks, Trivy pre-release and weekly security audits, Dependabot auto-merge, `main` -> `dev` sync, and weekly Friday stable patch releases.
-
-### Changed
-
-- Updated low-battery color tray icons to red (`#e06c65`) to clearly distinguish low charge from medium charge.
-- Preserved the tray icon charge level across temporary stale readings (`State::Stale`) so transient timeouts do not reset the icon color to green.
+- Per-device charge history time series stored in `$XDG_STATE_HOME/battery-life/samples.json` (throttled writes, 30-day retention, ring-buffer cap, and cleanup when forgetting a device).
+- Discharge ETA estimation and last-charged timestamps in `src/analytics.rs`, displayed as a compact sparkline bar chart and summary line in the details window and as an ETA line in expanded tray popup rows.
+- Declarative Compx `0x3554` receiver table (covering ZAOPIN Z1/Z2/Z11 and compatible `ff02:0002` receivers) and generalized multi-slot Logitech HID++ support for LIGHTSPEED, Unifying (`046d:c52b`), and Bolt (`046d:c548`) receivers with sysfs/UPower deduplication.
+- Synchronized `packaging/70-battery-life.rules` and `--print-udev-rules` with all newly supported USB receivers, plus a copy-pasteable `issue_summary` and per-interface `protocol`/`udev_access` fields in `--diagnose`.
 
 ### Fixed
 
-- Populated localized tray popup strings and settings immediately at startup before the first hardware scan completes.
-- Aligned tray icon low-battery level, popup/details low-battery highlighting, and low-battery tags with the configured alert threshold.
-- Removed scrolling and mouse-wheel input handling from the tray Settings view and sized it dynamically to fit all controls.
-- Fixed card bottom padding, long device name truncation, and USB access hint sizing/visibility in the details window.
-- Automatically refreshed enabled autostart entries when the AppImage path changes.
+- Added scheduled fallback triggers to `sync-main-to-dev.yml` so Dependabot PRs auto-merged via `GITHUB_TOKEN` sync back into `dev` reliably.

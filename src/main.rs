@@ -1,3 +1,4 @@
+mod analytics;
 mod autostart;
 mod hardware;
 mod history;
@@ -13,12 +14,14 @@ mod tray_icon;
 mod tray_service;
 mod ui;
 
+use analytics::DeviceAnalytics;
 use anyhow::{Context, Result};
-use history::DeviceHistory;
+use history::{DeviceHistory, SampleHistory};
 use model::{Device, State};
 use notifications::LowBatteryAlerts;
 use serde::Serialize;
 use std::{
+    collections::BTreeMap,
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
@@ -89,7 +92,7 @@ pub enum Event {
 }
 
 enum WindowEvent<'a> {
-    Update(&'a Snapshot, &'a Appearance, ResolvedTheme),
+    Update(&'a Snapshot, &'a Appearance, &'a BTreeMap<String, DeviceAnalytics>, ResolvedTheme),
     Show,
 }
 
@@ -224,6 +227,7 @@ fn run() -> Result<()> {
     let shared = Arc::new(Mutex::new(ui::WindowState {
         snapshot: initial.clone(),
         appearance: appearance.clone(),
+        analytics: BTreeMap::new(),
         theme: resolved_theme,
     }));
     let has_window = match slint::BackendSelector::new().select() {
@@ -256,11 +260,12 @@ fn run() -> Result<()> {
     std::thread::spawn(move || {
         monitor(handle, rx, instance, |event| {
             let show = matches!(event, WindowEvent::Show);
-            if let WindowEvent::Update(snapshot, appearance, resolved) = event
+            if let WindowEvent::Update(snapshot, appearance, analytics, resolved) = event
                 && let Ok(mut current) = shared.lock()
             {
                 current.snapshot = snapshot.clone();
                 current.appearance = appearance.clone();
+                current.analytics = analytics.clone();
                 current.theme = resolved;
             }
             let shared_update = shared.clone();
@@ -323,6 +328,18 @@ fn monitor(
         })
         .unwrap_or_default();
     let mut history_dirty = false;
+    let samples_path = history::samples_path();
+    let mut samples = samples_path
+        .as_deref()
+        .map(SampleHistory::load)
+        .transpose()
+        .unwrap_or_else(|error| {
+            eprintln!("Battery Life: could not read charge samples: {error:#}");
+            None
+        })
+        .unwrap_or_default();
+    let mut samples_dirty = false;
+    let mut analytics_map: BTreeMap<String, DeviceAnalytics> = BTreeMap::new();
     let mut alerts = LowBatteryAlerts::default();
     if let Err(error) = autostart::sync_if_enabled() {
         eprintln!("Battery Life: could not refresh autostart entry: {error:#}");
@@ -335,6 +352,7 @@ fn monitor(
     panel.send(panel::Message::Update(
         snapshot.clone(),
         appearance.clone(),
+        analytics_map.clone(),
         resolved_theme,
         autostart_enabled,
     ));
@@ -361,14 +379,31 @@ fn monitor(
                         }
                     }
                 }
+                samples_dirty |= samples.record(&next_snapshot.devices, next_snapshot.checked_at);
+                if let Some(path) = samples_path.as_deref().filter(|_| samples_dirty) {
+                    match samples.save(path) {
+                        Ok(()) => samples_dirty = false,
+                        Err(error) => {
+                            next_snapshot
+                                .warnings
+                                .push(format!("Could not save charge history: {error:#}"));
+                        }
+                    }
+                }
+                analytics_map = next_snapshot
+                    .devices
+                    .iter()
+                    .map(|device| (device.id.clone(), analytics::analyze(samples.samples_for(&device.id), device)))
+                    .collect();
                 alerts.update(&next_snapshot.devices, &session, &appearance);
                 system_theme = theme::detect_system_theme(Some(&session));
                 resolved_theme = appearance.theme.resolve(system_theme);
                 snapshot = next_snapshot;
-                window_event(WindowEvent::Update(&snapshot, &appearance, resolved_theme));
+                window_event(WindowEvent::Update(&snapshot, &appearance, &analytics_map, resolved_theme));
                 panel.send(panel::Message::Update(
                     snapshot.clone(),
                     appearance.clone(),
+                    analytics_map.clone(),
                     resolved_theme,
                     autostart_enabled,
                 ));
@@ -402,6 +437,7 @@ fn monitor(
                         panel.send(panel::Message::Update(
                             snapshot.clone(),
                             appearance.clone(),
+                            analytics_map.clone(),
                             resolved_theme,
                             autostart_enabled,
                         ));
@@ -412,6 +448,7 @@ fn monitor(
                         panel.send(panel::Message::Update(
                             snapshot.clone(),
                             appearance.clone(),
+                            analytics_map.clone(),
                             resolved_theme,
                             autostart_enabled,
                         ));
@@ -430,6 +467,18 @@ fn monitor(
                             }
                         }
                     }
+                    if samples.forget(&id) {
+                        samples_dirty = true;
+                        if let Some(path) = samples_path.as_deref() {
+                            match samples.save(path) {
+                                Ok(()) => samples_dirty = false,
+                                Err(error) => {
+                                    eprintln!("Battery Life: could not save charge history: {error:#}");
+                                }
+                            }
+                        }
+                    }
+                    analytics_map.remove(&id);
                     let mut prefs_changed = appearance.muted_devices.remove(&id);
                     prefs_changed |= appearance.hidden_devices.remove(&id);
                     prefs_changed |= appearance.custom_names.remove(&id).is_some();
@@ -451,10 +500,11 @@ fn monitor(
                     panel.send(panel::Message::Update(
                         snapshot.clone(),
                         appearance.clone(),
+                        analytics_map.clone(),
                         resolved_theme,
                         autostart_enabled,
                     ));
-                    window_event(WindowEvent::Update(&snapshot, &appearance, resolved_theme));
+                    window_event(WindowEvent::Update(&snapshot, &appearance, &analytics_map, resolved_theme));
                 }
                 Command::SetOrientation(_)
                 | Command::SetStyle(_)
@@ -512,13 +562,14 @@ fn monitor(
                     panel.send(panel::Message::Update(
                         snapshot.clone(),
                         appearance.clone(),
+                        analytics_map.clone(),
                         resolved_theme,
                         autostart_enabled,
                     ));
                     if let Err(error) = appearance.save() {
                         eprintln!("Battery Life: could not save settings: {error:#}");
                     }
-                    window_event(WindowEvent::Update(&snapshot, &appearance, resolved_theme));
+                    window_event(WindowEvent::Update(&snapshot, &appearance, &analytics_map, resolved_theme));
                 }
                 Command::Quit => return,
             },

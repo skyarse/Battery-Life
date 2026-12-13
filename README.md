@@ -34,9 +34,9 @@ AppImages from v0.1.13 onward include `.zsync` GitHub Releases update metadata f
 
 ## Features
 
-- **System tray popup & details window:** Left-click the tray icon to view devices, refresh readings, and expand rows for reading source, timestamp, per-device alert mute, hiding active devices, or removing disconnected ones. Open the details window to rename devices, mute/hide/remove them, or view charge bars. Right-click opens a compact Quit menu.
+- **System tray popup & details window:** Left-click the tray icon to view devices, refresh readings, and expand rows for estimated remaining battery time (ETA), reading source, timestamp, per-device alert mute, hiding active devices, or removing disconnected ones. Open the details window to view charge history graphs, ETA and last-charged timestamps, rename devices, or mute/hide/remove them. Right-click opens a compact Quit menu.
 - **Multi-level tray icon:** Reflects the lowest charge among visible active non-charging devices (full, high, medium, low) aligned with the configured alert threshold, with configurable orientation and monochrome/color styles.
-- **Automatic polling, D-Bus events & history:** Polls on a configurable interval (`15 s`–`5 min`, default `30 s`), reacts to UPower/BlueZ changes and resume from sleep, and remembers the last known reading when a device disconnects or does not respond.
+- **Automatic polling, D-Bus events & charge history:** Polls on a configurable interval (`15 s`–`5 min`, default `30 s`), reacts to UPower/BlueZ changes and resume from sleep, remembers the last known reading when a device disconnects, and stores compact per-device charge samples under `$XDG_STATE_HOME/battery-life/samples.json` for sparkline graphs and discharge ETA.
 - **Configurable low-battery alerts:** Choose the alert threshold (`Off`, `10%`–`40%`, default `25%`), toggle the bundled Warm notification sound, mute individual devices, or trigger a test notification from **Settings**. Automatic reminders are spaced at least one hour apart per device.
 - **Themes, localization & autostart:** Supports `System`, `Light`, and `Dark` themes, `System` / `English` / `Русский` language selection (auto-detected with English fallback, applied without restart), and a **Start on login** toggle.
 
@@ -46,8 +46,8 @@ Battery Life discovers wireless peripherals exposed through Linux `power_supply`
 
 | Device | Battery source |
 | --- | --- |
-| ZAOPIN Z2 Max | Compx 2.4 GHz receiver. |
-| Logitech G304 | LIGHTSPEED HID++ (`0x1000` / `0x1004`). |
+| ZAOPIN Z2 Max & compatible Compx 2.4 GHz mice | Compx `0x3554` receivers and dual-mode interfaces (`ff02:0002`, read-only handshake + battery). |
+| Logitech G304 & HID++ receivers | LIGHTSPEED, Unifying (`046d:c52b`), and Bolt (`046d:c548`) HID++ (`0x1000` / `0x1004`), with multi-slot probing and sysfs/UPower deduplication. |
 | 8BitDo Pro 2 | System battery info over Bluetooth in X mode, with passive Xbox HID fallback. |
 | CIY Tester 68 | System battery info only (2.4 GHz query protocol unconfirmed). |
 | MCHOSE V9 PRO | 2.4 GHz receiver (10% steps and cable charging state). |

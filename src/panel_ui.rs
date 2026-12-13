@@ -1,12 +1,13 @@
 use crate::{
     Command, Event, Snapshot,
+    analytics::{self, DeviceAnalytics},
     i18n::Language,
     model::State,
     theme::{ResolvedTheme, ThemePreference},
     tray_icon::{Appearance, Orientation, POLL_INTERVAL_OPTIONS, Style, THRESHOLD_OPTIONS},
 };
 use slint::{ModelRc, SharedString, VecModel};
-use std::{cell::Cell, rc::Rc, sync::mpsc};
+use std::{cell::Cell, collections::BTreeMap, rc::Rc, sync::mpsc};
 
 slint::slint! {
     #[edition = "1.19"]
@@ -15,6 +16,7 @@ slint::slint! {
         id: string,
         name: string,
         value: string,
+        eta: string,
         detail: string,
         source: string,
         muted: bool,
@@ -69,7 +71,7 @@ slint::slint! {
         in property <bool> light-theme: false;
         in property <string> app-version;
         in-out property <bool> exit-menu: false;
-        out property <length> desired-height: root.exit-menu ? 58px : root.settings ? panel-body.preferred-height : min(560px, 102px + max(1, root.rows.length) * 44px + (root.expanded-id != "" ? 116px : 0px));
+        out property <length> desired-height: root.exit-menu ? 58px : root.settings ? panel-body.preferred-height : min(560px, 102px + max(1, root.rows.length) * 44px + (root.expanded-id != "" ? 132px : 0px));
         in-out property <bool> settings: false;
         in-out property <string> expanded-id;
         public function apply-theme(light: bool) {
@@ -199,6 +201,12 @@ slint::slint! {
                                             font-size: 14px;
                                             horizontal-alignment: right;
                                         }
+                                    }
+                                    if root.expanded-id == row.id && row.eta != "": Text {
+                                        text: row.eta;
+                                        color: root.accent-ok;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
                                     }
                                     if root.expanded-id == row.id: Text {
                                         text: row.detail;
@@ -415,6 +423,7 @@ pub fn update(
     panel: &TrayPanel,
     snapshot: &Snapshot,
     appearance: &Appearance,
+    analytics_map: &BTreeMap<String, DeviceAnalytics>,
     theme: ResolvedTheme,
     autostart: bool,
 ) {
@@ -483,10 +492,16 @@ pub fn update(
                 Some(time) => format!("{} · {time}", device.source),
                 None => device.source.clone(),
             };
+            let eta = analytics_map
+                .get(&device.id)
+                .and_then(|info| info.eta_secs)
+                .map(|secs| lang.t_fmt("eta_remaining", &[("eta", analytics::format_eta(secs, lang))]))
+                .unwrap_or_default();
             PanelRow {
                 id: device.id.clone().into(),
                 name: appearance.display_name(device, lang).into(),
                 value: device.label_at(lang, low_threshold).into(),
+                eta: eta.into(),
                 detail: lang.message(&device.detail).into(),
                 source: source.into(),
                 muted: appearance.muted_devices.contains(&device.id),
@@ -576,7 +591,12 @@ mod tests {
         device.reading(Some(45), None, Some(false), true, "USB HID · Compx");
         let snapshot = Snapshot { version: "test", checked_at: 0, devices: vec![device], warnings: vec![] };
         let russian = Appearance { language: Language::Russian, ..Appearance::default() };
-        update(&panel, &snapshot, &russian, ResolvedTheme::Dark, false);
+        let mut analytics_map = BTreeMap::new();
+        analytics_map.insert(
+            "probe".into(),
+            DeviceAnalytics { eta_secs: Some(14 * 3600), last_charged_at: None, bars: vec![60, 45] },
+        );
+        update(&panel, &snapshot, &russian, &analytics_map, ResolvedTheme::Dark, false);
         panel.show().unwrap();
         let mut pixels = vec![PremultipliedRgbaColor::default(); 800 * 700];
         let mut render = || {
@@ -630,7 +650,7 @@ mod tests {
         assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::ForgetDevice(ref id))) if id == "probe"));
 
         let english = Appearance { language: Language::English, ..Appearance::default() };
-        update(&panel, &snapshot, &english, ResolvedTheme::Light, true);
+        update(&panel, &snapshot, &english, &analytics_map, ResolvedTheme::Light, true);
         assert!(panel.get_light_theme());
         assert_eq!(panel.get_tr().settings, "Settings");
         assert_eq!(panel.get_app_version(), "vtest");
@@ -639,12 +659,12 @@ mod tests {
         panel.set_expanded_id("probe".into());
         let mut hidden = english.clone();
         hidden.hidden_devices.insert("probe".into());
-        update(&panel, &snapshot, &hidden, ResolvedTheme::Light, true);
+        update(&panel, &snapshot, &hidden, &analytics_map, ResolvedTheme::Light, true);
         assert_eq!(panel.get_expanded_id(), "");
         assert_eq!(panel.get_hidden_count(), 1);
         render();
         let settings_height_with_hidden = panel.get_desired_height();
-        update(&panel, &snapshot, &english, ResolvedTheme::Light, true);
+        update(&panel, &snapshot, &english, &analytics_map, ResolvedTheme::Light, true);
         assert_eq!(panel.get_hidden_count(), 0);
         render();
         let settings_height_base = panel.get_desired_height();
@@ -680,7 +700,7 @@ mod tests {
         for theme in [ResolvedTheme::Dark, ResolvedTheme::Light] {
             for language in [Language::Russian, Language::English] {
                 let appearance = Appearance { language, ..Appearance::default() };
-                update(&panel, &snapshot, &appearance, theme, false);
+                update(&panel, &snapshot, &appearance, &BTreeMap::new(), theme, false);
                 for scale in [1.0_f32, 1.25, 2.0] {
                     surface.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: scale });
                     for page in ["devices", "expanded", "settings", "quit"] {
