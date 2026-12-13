@@ -12,6 +12,36 @@ pub struct Reading {
     pub approximate: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompxReading {
+    pub reading: Reading,
+    pub cid: u8,
+    pub mid: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HidppSlotReading {
+    pub reading: Reading,
+    pub name: Option<String>,
+}
+
+pub fn compx_model_name(cid: u8, mid: u8) -> Option<&'static str> {
+    match (cid, mid) {
+        (7, 1) => Some("ZAOPIN Z1 Pro"),
+        (7, 2 | 11) => Some("ZAOPIN Z2"),
+        (7, 3) => Some("ZAOPIN Z2 Mini"),
+        (7, 4) => Some("ZAOPIN Z1 Pro Max"),
+        (7, 5) => Some("ZAOPIN Z2 Max"),
+        (7, 6) => Some("ZAOPIN Z2 Mini Max"),
+        (7, 9) => Some("ZAOPIN Z11"),
+        _ => None,
+    }
+}
+
+pub fn is_zaopin_z2_max(product_id: u16, cid: u8, mid: u8) -> bool {
+    product_id == 0xf517 || (cid, mid) == (7, 5)
+}
+
 #[derive(Debug)]
 pub struct DeviceOffline(&'static str);
 
@@ -88,18 +118,18 @@ fn parse_mchose(report: &[u8]) -> Result<Reading> {
     }
 }
 
-fn is_hidpp_offline(p: &[u8]) -> bool {
+fn is_hidpp_offline(p: &[u8], slot: u8) -> bool {
     p.len() >= 6
         && matches!(p[0], 0x10 | 0x11)
-        && p[1] == 1
+        && p[1] == slot
         && p[2] == 0x8f
-        && matches!(p[5], 0x08..=0x0a)
+        && matches!(p[5], 0x05 | 0x08..=0x0a)
 }
 
-pub fn parse_hidpp(p: &[u8], feature: u8, software_id: u8) -> Option<Reading> {
+pub fn parse_hidpp_slot(p: &[u8], slot: u8, feature: u8, software_id: u8) -> Option<Reading> {
     if p.len() < 7
         || !matches!(p[0], 0x10 | 0x11)
-        || p[1] != 1
+        || p[1] != slot
         || p[2] != feature
         || p[3] != software_id
         || p[4] > 100
@@ -111,14 +141,19 @@ pub fn parse_hidpp(p: &[u8], feature: u8, software_id: u8) -> Option<Reading> {
         0 | 3 => Some(false),
         _ => None,
     };
-    // BATTERY_STATUS 0x1000 is coarse on the AA-powered G304/G305.
+    // BATTERY_STATUS 0x1000 is coarse on AA-powered mice such as G304/G305.
     Some(Reading { percent: Some(p[4]), level: None, charging, approximate: true })
 }
 
-pub fn parse_hidpp_unified(p: &[u8], feature: u8, software_id: u8) -> Option<Reading> {
+#[cfg(test)]
+pub fn parse_hidpp(p: &[u8], feature: u8, software_id: u8) -> Option<Reading> {
+    parse_hidpp_slot(p, 1, feature, software_id)
+}
+
+pub fn parse_hidpp_unified_slot(p: &[u8], slot: u8, feature: u8, software_id: u8) -> Option<Reading> {
     if p.len() < 7
         || !matches!(p[0], 0x10 | 0x11)
-        || p[1] != 1
+        || p[1] != slot
         || p[2] != feature
         || p[3] != (0x10 | software_id)
     {
@@ -144,6 +179,11 @@ pub fn parse_hidpp_unified(p: &[u8], feature: u8, software_id: u8) -> Option<Rea
         None
     }?;
     Some(Reading { percent: None, level: Some(level.into()), charging, approximate: true })
+}
+
+#[cfg(test)]
+pub fn parse_hidpp_unified(p: &[u8], feature: u8, software_id: u8) -> Option<Reading> {
+    parse_hidpp_unified_slot(p, 1, feature, software_id)
 }
 
 pub fn parse_xbox_battery(p: &[u8]) -> Option<Reading> {
@@ -185,8 +225,8 @@ fn write(dev: &HidDevice, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn zaopin(dev: &HidDevice, product_id: u16) -> Result<Reading> {
-    // Compx receivers can use the same USB ID for different brands and models.
+pub fn compx(dev: &HidDevice) -> Result<CompxReading> {
+    // Compx receivers share USB IDs across brands; handshake + checksum validate every reply.
     let mut identify = compx_packet(1);
     identify[5] = 8;
     let nonce = std::time::SystemTime::now()
@@ -199,7 +239,10 @@ pub fn zaopin(dev: &HidDevice, product_id: u16) -> Result<Reading> {
     let identity = response(dev, Duration::from_millis(600), |p| compx_valid(p, 1) && p[5] >= 7)
         .context("Compx, identification reply 0x01")?;
     let (cid, mid) = (identity[10], identity[11]);
-    check_zaopin_identity(product_id, cid, mid)?;
+    // Per hrtz protocol docs, (0, 0) indicates a sleeping or unpaired Compx receiver.
+    if (cid, mid) == (0, 0) {
+        return Err(DeviceOffline("The mouse is asleep or disconnected from the receiver").into());
+    }
     std::thread::sleep(Duration::from_millis(10));
     // Confirm the mouse is online so a receiver's cached value is not treated as fresh.
     write(dev, &compx_packet(3)).context("Compx, connection query 0x03")?;
@@ -212,17 +255,7 @@ pub fn zaopin(dev: &HidDevice, product_id: u16) -> Result<Reading> {
     write(dev, &compx_packet(4)).context("Compx, battery query 0x04")?;
     let p = response(dev, Duration::from_millis(600), |p| parse_compx(p).is_some())
         .with_context(|| format!("Compx, battery reply 0x04 (CID {cid}, MID {mid})"))?;
-    Ok(parse_compx(&p).unwrap())
-}
-
-fn check_zaopin_identity(product_id: u16, cid: u8, mid: u8) -> Result<()> {
-    // The reported Z2 Max uses the 3554:f517 receiver on usage ff02:0002,
-    // but its valid handshake returns different model bytes. Limit the
-    // exception to that receiver. Link and battery replies are still checked.
-    if product_id != 0xf517 && (cid, mid) != (7, 5) {
-        bail!("Receiver did not confirm ZAOPIN Z2 Max (CID {cid}, MID {mid})");
-    }
-    Ok(())
+    Ok(CompxReading { reading: parse_compx(&p).unwrap(), cid, mid })
 }
 
 pub fn mchose(dev: &HidDevice) -> Result<Reading> {
@@ -233,46 +266,96 @@ pub fn mchose(dev: &HidDevice) -> Result<Reading> {
     parse_mchose(&reply)
 }
 
-fn query_hidpp_feature(dev: &HidDevice, feature_id: [u8; 2], software_id: u8) -> Result<u8> {
-    write(dev, &[0x10, 1, 0, software_id, feature_id[0], feature_id[1], 0])?;
-    let root = response(dev, Duration::from_millis(700), |p| {
-        is_hidpp_offline(p)
-            || (p.len() >= 7 && matches!(p[0], 0x10 | 0x11) && p[1] == 1 && p[2] == 0 && p[3] == software_id)
+fn query_hidpp_feature(dev: &HidDevice, slot: u8, feature_id: [u8; 2], software_id: u8, timeout: Duration) -> Result<u8> {
+    write(dev, &[0x10, slot, 0, software_id, feature_id[0], feature_id[1], 0])?;
+    let root = response(dev, timeout, |p| {
+        is_hidpp_offline(p, slot)
+            || (p.len() >= 7 && matches!(p[0], 0x10 | 0x11) && p[1] == slot && p[2] == 0 && p[3] == software_id)
     })?;
-    if is_hidpp_offline(&root) {
+    if is_hidpp_offline(&root, slot) {
         return Err(DeviceOffline("The mouse is asleep or disconnected from the receiver").into());
     }
     Ok(root[4])
 }
 
-pub fn logitech(dev: &HidDevice) -> Result<Reading> {
+fn query_hidpp_device_name(dev: &HidDevice, slot: u8, software_id: u8) -> Option<String> {
+    let feature_name = query_hidpp_feature(dev, slot, [0x00, 0x05], software_id, Duration::from_millis(300)).ok()?;
+    if feature_name == 0 {
+        return None;
+    }
+    // Function 0x00: getDeviceNameCount -> byte 4 holds byte length of name.
+    write(dev, &[0x10, slot, feature_name, software_id, 0, 0, 0]).ok()?;
+    let count_reply = response(dev, Duration::from_millis(300), |p| {
+        p.len() >= 5
+            && matches!(p[0], 0x10 | 0x11)
+            && p[1] == slot
+            && p[2] == feature_name
+            && p[3] == software_id
+    })
+    .ok()?;
+    let total_len = usize::from(count_reply[4]).min(64);
+    if total_len == 0 {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(total_len);
+    while raw.len() < total_len {
+        let offset = raw.len() as u8;
+        // Function 0x10: getDeviceName(charIndex) -> returns UTF-8 bytes starting at byte 4.
+        write(dev, &[0x10, slot, feature_name, 0x10 | software_id, offset, 0, 0]).ok()?;
+        let chunk = response(dev, Duration::from_millis(300), |p| {
+            p.len() >= 7
+                && matches!(p[0], 0x10 | 0x11)
+                && p[1] == slot
+                && p[2] == feature_name
+                && p[3] == (0x10 | software_id)
+        })
+        .ok()?;
+        let payload = &chunk[4..];
+        let need = total_len - raw.len();
+        let take = need.min(payload.len());
+        if take == 0 {
+            break;
+        }
+        raw.extend_from_slice(&payload[..take]);
+    }
+    let cleaned = String::from_utf8_lossy(&raw).trim_matches(['\0', ' ', '\t']).to_owned();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+pub fn logitech_slot(dev: &HidDevice, slot: u8, query_name: bool) -> Result<HidppSlotReading> {
     const SOFTWARE: u8 = 0x0b;
+    let probe_timeout = if slot == 1 { Duration::from_millis(700) } else { Duration::from_millis(250) };
     // Discover BATTERY_STATUS (0x1000) first; fall back to UNIFIED_BATTERY (0x1004).
-    let feature_status = query_hidpp_feature(dev, [0x10, 0x00], SOFTWARE)?;
-    if feature_status != 0 {
-        write(dev, &[0x10, 1, feature_status, SOFTWARE, 0, 0, 0])?;
+    let feature_status = query_hidpp_feature(dev, slot, [0x10, 0x00], SOFTWARE, probe_timeout)?;
+    let reading = if feature_status != 0 {
+        write(dev, &[0x10, slot, feature_status, SOFTWARE, 0, 0, 0])?;
         let p = response(dev, Duration::from_millis(700), |p| {
-            is_hidpp_offline(p) || parse_hidpp(p, feature_status, SOFTWARE).is_some()
+            is_hidpp_offline(p, slot) || parse_hidpp_slot(p, slot, feature_status, SOFTWARE).is_some()
         })?;
-        if is_hidpp_offline(&p) {
+        if is_hidpp_offline(&p, slot) {
             return Err(DeviceOffline("The mouse is asleep or disconnected from the receiver").into());
         }
-        return Ok(parse_hidpp(&p, feature_status, SOFTWARE).unwrap());
-    }
-
-    let feature_unified = query_hidpp_feature(dev, [0x10, 0x04], SOFTWARE)?;
-    if feature_unified != 0 {
-        write(dev, &[0x10, 1, feature_unified, 0x10 | SOFTWARE, 0, 0, 0])?;
+        parse_hidpp_slot(&p, slot, feature_status, SOFTWARE).unwrap()
+    } else {
+        let feature_unified = query_hidpp_feature(dev, slot, [0x10, 0x04], SOFTWARE, Duration::from_millis(700))?;
+        if feature_unified == 0 {
+            bail!("Mouse does not report HID++ battery feature");
+        }
+        write(dev, &[0x10, slot, feature_unified, 0x10 | SOFTWARE, 0, 0, 0])?;
         let p = response(dev, Duration::from_millis(700), |p| {
-            is_hidpp_offline(p) || parse_hidpp_unified(p, feature_unified, SOFTWARE).is_some()
+            is_hidpp_offline(p, slot) || parse_hidpp_unified_slot(p, slot, feature_unified, SOFTWARE).is_some()
         })?;
-        if is_hidpp_offline(&p) {
+        if is_hidpp_offline(&p, slot) {
             return Err(DeviceOffline("The mouse is asleep or disconnected from the receiver").into());
         }
-        return Ok(parse_hidpp_unified(&p, feature_unified, SOFTWARE).unwrap());
-    }
-
-    bail!("Mouse does not report HID++ battery feature")
+        parse_hidpp_unified_slot(&p, slot, feature_unified, SOFTWARE).unwrap()
+    };
+    let name = if query_name {
+        query_hidpp_device_name(dev, slot, SOFTWARE)
+    } else {
+        None
+    };
+    Ok(HidppSlotReading { reading, name })
 }
 
 /// Passive only: no mode-switching, vibration or controller setup commands.
@@ -286,10 +369,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reported_8k_receiver_does_not_require_the_reference_model_code() {
-        assert!(check_zaopin_identity(0xf517, 7, 9).is_ok());
-        assert!(check_zaopin_identity(0xf527, 7, 9).is_err());
-        assert!(check_zaopin_identity(0xf527, 7, 5).is_ok());
+    fn compx_identifies_known_zaopin_models_and_8k_receiver() {
+        assert!(is_zaopin_z2_max(0xf517, 7, 9));
+        assert!(!is_zaopin_z2_max(0xf527, 7, 9));
+        assert!(is_zaopin_z2_max(0xf527, 7, 5));
+        assert_eq!(compx_model_name(7, 4), Some("ZAOPIN Z1 Pro Max"));
+        assert_eq!(compx_model_name(7, 5), Some("ZAOPIN Z2 Max"));
+        assert_eq!(compx_model_name(7, 9), Some("ZAOPIN Z11"));
+        assert_eq!(compx_model_name(1, 2), None);
     }
 
     fn compx_reply() -> [u8; 17] {
@@ -347,13 +434,19 @@ mod tests {
         assert_eq!(parse_hidpp(&[0x10, 1, 5, 0x0b, 90, 50, 1], 5, 0x0b).unwrap().charging, Some(true));
         assert!(parse_hidpp(&p, 6, 0x0b).is_none());
         assert!(parse_hidpp(&p, 5, 0x0c).is_none());
-        assert!(is_hidpp_offline(&[0x10, 1, 0x8f, 0x00, 0x0b, 0x08, 0x00]));
-        assert!(!is_hidpp_offline(&[0x10, 1, 0x8f, 0x00, 0x0b, 0x01, 0x00]));
+        assert!(is_hidpp_offline(&[0x10, 1, 0x8f, 0x00, 0x0b, 0x08, 0x00], 1));
+        assert!(is_hidpp_offline(&[0x10, 3, 0x8f, 0x00, 0x0b, 0x05, 0x00], 3));
+        assert!(!is_hidpp_offline(&[0x10, 1, 0x8f, 0x00, 0x0b, 0x01, 0x00], 1));
 
         let unified = parse_hidpp_unified(&[0x11, 1, 7, 0x1b, 84, 0x04, 1], 7, 0x0b).unwrap();
         assert_eq!(unified.percent, Some(84));
         assert_eq!(unified.charging, Some(true));
         assert!(!unified.approximate);
+
+        let slot2 = parse_hidpp_unified_slot(&[0x11, 2, 7, 0x1b, 65, 0x04, 0], 2, 7, 0x0b).unwrap();
+        assert_eq!(slot2.percent, Some(65));
+        assert_eq!(slot2.charging, Some(false));
+        assert!(parse_hidpp_unified_slot(&[0x11, 2, 7, 0x1b, 65, 0x04, 0], 1, 7, 0x0b).is_none());
     }
 
     #[test]
