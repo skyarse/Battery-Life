@@ -15,13 +15,13 @@ concurrency:
 
 jobs:
   appimage:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 25
     outputs:
       tag: ${{ steps.package.outputs.tag }}
     steps:
       - name: Check out source
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install build tools
@@ -38,9 +38,9 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-1.99.1-${{ hashFiles('Cargo.lock') }}
+          key: cargo-${{ runner.os }}-26.04-${{ runner.arch }}-1.99.1-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-${{ runner.os }}-${{ runner.arch }}-1.99.1-
+            cargo-${{ runner.os }}-26.04-${{ runner.arch }}-1.99.1-
       - name: Prepare release version
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
@@ -134,10 +134,21 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  security:
+    needs: [appimage]
+    permissions:
+      contents: read
+      security-events: write
+    uses: skyarse/ci-workflows/.github/workflows/trivy.yml@9dac9ef4706b97963e5b0af1f59bdcafb7a73916 # v1.0.0
+    with:
+      title: Trivy pre-release scan (${{ github.ref_name }})
+      appimage-artifact: Battery-Life-x86_64
+      sarif-category: battery-life
+
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: appimage
-    runs-on: ubuntu-24.04
+    needs: [appimage, security]
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: write
