@@ -9,6 +9,7 @@ use slint::{ModelRc, SharedString, VecModel};
 use std::{cell::Cell, rc::Rc, sync::mpsc};
 
 slint::slint! {
+    #[edition = "1.19"]
     import { Button, CheckBox, ComboBox, Palette, ScrollView } from "std-widgets.slint";
     export struct PanelRow {
         id: string,

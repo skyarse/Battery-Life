@@ -18,6 +18,7 @@ pub struct WindowState {
 }
 
 slint::slint! {
+    #[edition = "1.19"]
     import { Button, LineEdit, Palette, ScrollView } from "std-widgets.slint";
     export struct DeviceRow {
         id: string,
