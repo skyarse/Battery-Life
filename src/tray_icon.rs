@@ -59,7 +59,7 @@ impl TrayLevel {
     pub fn from_devices_with_threshold(devices: &[Device], low_threshold: u8) -> Self {
         let lowest = devices
             .iter()
-            .filter(|d| d.state == State::Ready && d.charging != Some(true))
+            .filter(|d| matches!(d.state, State::Ready | State::Stale) && d.charging != Some(true))
             .filter_map(Device::effective_percent)
             .min();
         let low_cutoff = if low_threshold > 0 { low_threshold } else { LOW_BATTERY_PERCENT };
@@ -105,8 +105,6 @@ pub struct Appearance {
     pub notification_threshold: u8,
     #[serde(default = "default_true")]
     pub notification_sound: bool,
-    #[serde(default)]
-    pub notify_full_charge: bool,
     #[serde(default = "default_poll_interval")]
     pub poll_interval_secs: u16,
     pub muted_devices: BTreeSet<String>,
@@ -125,7 +123,6 @@ impl Default for Appearance {
             theme: ThemePreference::System,
             notification_threshold: DEFAULT_NOTIFICATION_THRESHOLD,
             notification_sound: true,
-            notify_full_charge: false,
             poll_interval_secs: DEFAULT_POLL_INTERVAL_SECS,
             muted_devices: BTreeSet::new(),
             hidden_devices: BTreeSet::new(),
@@ -267,7 +264,15 @@ mod tests {
         let mut twenty_two = Device::new("d", "Mouse", "");
         twenty_two.reading(Some(22), None, Some(false), false, "test");
         assert_eq!(TrayLevel::from_devices_with_threshold(&[twenty_two.clone()], 25), TrayLevel::Low);
-        assert_eq!(TrayLevel::from_devices_with_threshold(&[twenty_two], 15), TrayLevel::Mid);
+        assert_eq!(TrayLevel::from_devices_with_threshold(&[twenty_two.clone()], 15), TrayLevel::Mid);
+
+        let mut stale_mid = twenty_two.clone();
+        stale_mid.state = State::Stale;
+        assert_eq!(TrayLevel::from_devices_with_threshold(&[stale_mid], 15), TrayLevel::Mid);
+
+        let mut offline_low = twenty_two;
+        offline_low.state = State::Offline;
+        assert_eq!(TrayLevel::from_devices_with_threshold(&[offline_low], 25), TrayLevel::High);
     }
 
     #[test]

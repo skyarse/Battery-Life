@@ -70,7 +70,6 @@ pub enum Command {
     SetLanguage(i18n::Language),
     SetThreshold(u8),
     SetSound(bool),
-    SetNotifyFullCharge(bool),
     SetPollInterval(u16),
     SetAutostart(bool),
     ToggleMute(String),
@@ -463,7 +462,6 @@ fn monitor(
                 | Command::SetLanguage(_)
                 | Command::SetThreshold(_)
                 | Command::SetSound(_)
-                | Command::SetNotifyFullCharge(_)
                 | Command::SetPollInterval(_)
                 | Command::ToggleMute(_)
                 | Command::HideDevice(_)
@@ -484,10 +482,6 @@ fn monitor(
                             recheck_alerts = true;
                         }
                         Command::SetSound(value) => appearance.notification_sound = value,
-                        Command::SetNotifyFullCharge(value) => {
-                            appearance.notify_full_charge = value;
-                            recheck_alerts = true;
-                        }
                         Command::SetPollInterval(value) => {
                             appearance.poll_interval_secs = value;
                             next_scan = Instant::now() + appearance.poll_interval();

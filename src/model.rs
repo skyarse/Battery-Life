@@ -98,16 +98,6 @@ impl Device {
         percent_low || (threshold > 0 && level_low)
     }
 
-    pub fn is_full_battery(&self) -> bool {
-        self.state == State::Ready
-            && (self.percent == Some(100)
-                || self
-                    .level
-                    .as_deref()
-                    .and_then(normalize_level)
-                    .is_some_and(|lvl| lvl == "Full"))
-    }
-
     /// Returns a comparable 0..=100 value for tray icon level selection without inventing displayed percentages.
     pub fn effective_percent(&self) -> Option<u8> {
         if let Some(p) = self.percent {
@@ -228,18 +218,5 @@ mod tests {
         device.reading(Some(22), None, Some(false), false, "USB HID");
         assert_eq!(device.label_at(ResolvedLanguage::English, 25), "low battery · 22%");
         assert_eq!(device.label_at(ResolvedLanguage::English, 15), "22%");
-    }
-
-    #[test]
-    fn full_battery_requires_ready_state_and_full_reading() {
-        let mut device = Device::new("headset", "MCHOSE V9 PRO", "");
-        device.reading(Some(99), None, Some(true), false, "USB HID");
-        assert!(!device.is_full_battery());
-        device.reading(Some(100), None, Some(true), false, "USB HID");
-        assert!(device.is_full_battery());
-        device.state = State::Stale;
-        assert!(!device.is_full_battery());
-        device.reading(None, Some("Full".into()), Some(false), true, "UPower");
-        assert!(device.is_full_battery());
     }
 }

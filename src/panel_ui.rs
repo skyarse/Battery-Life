@@ -33,7 +33,6 @@ slint::slint! {
         alert-threshold: string,
         poll-interval: string,
         notification-sound: string,
-        notify-full-charge: string,
         autostart: string,
         restore-hidden: string,
         test-notification: string,
@@ -64,7 +63,6 @@ slint::slint! {
         in property <int> threshold-index;
         in property <int> poll-interval-index;
         in property <bool> notification-sound: true;
-        in property <bool> notify-full-charge: false;
         in property <bool> autostart: false;
         in property <int> hidden-count: 0;
         in property <bool> light-theme: false;
@@ -88,7 +86,6 @@ slint::slint! {
         callback set-threshold(int);
         callback set-poll-interval(int);
         callback set-sound(bool);
-        callback set-full-charge(bool);
         callback set-autostart(bool);
         callback toggle-mute(string);
         callback hide-device(string);
@@ -303,11 +300,6 @@ slint::slint! {
                         toggled => { root.set-sound(self.checked); }
                     }
                     CheckBox {
-                        text: root.tr.notify-full-charge;
-                        checked: root.notify-full-charge;
-                        toggled => { root.set-full-charge(self.checked); }
-                    }
-                    CheckBox {
                         text: root.tr.autostart;
                         checked: root.autostart;
                         toggled => { root.set-autostart(self.checked); }
@@ -391,10 +383,6 @@ pub fn create(tx: mpsc::Sender<Event>, dismiss: Rc<Cell<bool>>) -> anyhow::Resul
         let _ = sender.send(Event::Command(Command::SetSound(enabled)));
     });
     let sender = tx.clone();
-    panel.on_set_full_charge(move |enabled| {
-        let _ = sender.send(Event::Command(Command::SetNotifyFullCharge(enabled)));
-    });
-    let sender = tx.clone();
     panel.on_set_autostart(move |enabled| {
         let _ = sender.send(Event::Command(Command::SetAutostart(enabled)));
     });
@@ -448,7 +436,6 @@ pub fn update(
         alert_threshold: lang.t("notification_threshold").into(),
         poll_interval: lang.t("poll_interval").into(),
         notification_sound: lang.t("notification_sound").into(),
-        notify_full_charge: lang.t("notify_full_charge").into(),
         autostart: lang.t("autostart").into(),
         restore_hidden: lang.t_fmt("restore_hidden", &[("count", hidden_count.to_string())]).into(),
         test_notification: lang.t("test_notification").into(),
@@ -550,7 +537,6 @@ pub fn update(
             .unwrap_or(1) as i32,
     );
     panel.set_notification_sound(appearance.notification_sound);
-    panel.set_notify_full_charge(appearance.notify_full_charge);
     panel.set_autostart(autostart);
     panel.set_hidden_count(hidden_count as i32);
 }
@@ -629,8 +615,6 @@ mod tests {
         assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetPollInterval(60)))));
         panel.invoke_set_sound(false);
         assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetSound(false)))));
-        panel.invoke_set_full_charge(true);
-        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetNotifyFullCharge(true)))));
         panel.invoke_set_autostart(true);
         assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetAutostart(true)))));
         panel.invoke_refresh();
