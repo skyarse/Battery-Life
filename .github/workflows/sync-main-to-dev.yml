@@ -3,6 +3,11 @@ name: Sync main to dev
 on:
   push:
     branches: [main]
+  schedule:
+    # Catch commits merged via GITHUB_TOKEN (e.g. Dependabot auto-merge) that do not emit push events.
+    - cron: '30 10 * * 5'
+    - cron: '30 17 * * 5'
+    - cron: '0 3 * * *'
   workflow_dispatch:
 
 permissions:
