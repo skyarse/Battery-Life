@@ -70,7 +70,7 @@ slint::slint! {
         in property <bool> light-theme: false;
         in property <string> app-version;
         in-out property <bool> exit-menu: false;
-        out property <length> desired-height: root.exit-menu ? 58px : root.settings ? 560px : min(560px, 102px + max(1, root.rows.length) * 44px + (root.expanded-id != "" ? 116px : 0px));
+        out property <length> desired-height: root.exit-menu ? 58px : root.settings ? panel-body.preferred-height : min(560px, 102px + max(1, root.rows.length) * 44px + (root.expanded-id != "" ? 116px : 0px));
         in-out property <bool> settings: false;
         in-out property <string> expanded-id;
         public function apply-theme(light: bool) {
@@ -133,10 +133,11 @@ slint::slint! {
                 }
                 quit-target := TouchArea { clicked => { root.quit(); root.dismiss(); } }
             }
-            if !root.exit-menu: VerticalLayout {
+            panel-body := VerticalLayout {
+                visible: !root.exit-menu;
                 padding: 14px;
-                spacing: 9px;
-                HorizontalLayout {
+                spacing: 8px;
+                if !root.exit-menu: HorizontalLayout {
                     spacing: 6px;
                     Text {
                         text: root.settings ? root.tr.settings : "Battery Life";
@@ -161,9 +162,10 @@ slint::slint! {
                     }
                     Button { text: "×"; max-width: 28px; horizontal-stretch: 0; clicked => { root.dismiss(); } }
                 }
-                if !root.settings: ScrollView {
+                if !root.exit-menu && !root.settings: ScrollView {
                     vertical-stretch: 1;
                     VerticalLayout {
+                        padding-right: root.rows.length > 9 ? 12px : 0px;
                         spacing: 6px;
                         alignment: start;
                         if root.rows.length == 0: Text {
@@ -238,78 +240,92 @@ slint::slint! {
                         }
                     }
                 }
-                if root.settings: ScrollView {
-                    vertical-stretch: 1;
+                if !root.exit-menu && root.settings: VerticalLayout {
+                    spacing: 6px;
+                    alignment: start;
                     VerticalLayout {
-                        padding-right: 4px;
-                        spacing: 7px;
-                        alignment: start;
+                        spacing: 3px;
                         Text { text: root.tr.icon-orientation; color: root.text-primary; }
                         ComboBox {
                             model: root.orientation-options;
                             current-index: root.orientation;
                             selected(value) => { root.set-orientation(self.current-index); }
                         }
+                    }
+                    VerticalLayout {
+                        spacing: 3px;
                         Text { text: root.tr.icon-style; color: root.text-primary; }
                         ComboBox {
                             model: root.style-options;
                             current-index: root.icon-style;
                             selected(value) => { root.set-style(self.current-index); }
                         }
+                    }
+                    VerticalLayout {
+                        spacing: 3px;
                         Text { text: root.tr.theme; color: root.text-primary; }
                         ComboBox {
                             model: root.theme-options;
                             current-index: root.theme-index;
                             selected(value) => { root.set-theme(self.current-index); }
                         }
+                    }
+                    VerticalLayout {
+                        spacing: 3px;
                         Text { text: root.tr.language; color: root.text-primary; }
                         ComboBox {
                             model: root.language-options;
                             current-index: root.language-index;
                             selected(value) => { root.set-language(self.current-index); }
                         }
+                    }
+                    VerticalLayout {
+                        spacing: 3px;
                         Text { text: root.tr.alert-threshold; color: root.text-primary; }
                         ComboBox {
                             model: root.threshold-options;
                             current-index: root.threshold-index;
                             selected(value) => { root.set-threshold(self.current-index); }
                         }
+                    }
+                    VerticalLayout {
+                        spacing: 3px;
                         Text { text: root.tr.poll-interval; color: root.text-primary; }
                         ComboBox {
                             model: root.poll-interval-options;
                             current-index: root.poll-interval-index;
                             selected(value) => { root.set-poll-interval(self.current-index); }
                         }
-                        CheckBox {
-                            text: root.tr.notification-sound;
-                            checked: root.notification-sound;
-                            toggled => { root.set-sound(self.checked); }
-                        }
-                        CheckBox {
-                            text: root.tr.notify-full-charge;
-                            checked: root.notify-full-charge;
-                            toggled => { root.set-full-charge(self.checked); }
-                        }
-                        CheckBox {
-                            text: root.tr.autostart;
-                            checked: root.autostart;
-                            toggled => { root.set-autostart(self.checked); }
-                        }
-                        if root.hidden-count > 0: Button {
-                            text: root.tr.restore-hidden;
-                            clicked => { root.restore-hidden(); }
-                        }
-                        Button {
-                            text: root.tr.test-notification;
-                            clicked => { root.test-notification(); }
-                        }
-                        Button {
-                            text: root.tr.open-window;
-                            clicked => { root.open-details(); root.dismiss(); }
-                        }
+                    }
+                    CheckBox {
+                        text: root.tr.notification-sound;
+                        checked: root.notification-sound;
+                        toggled => { root.set-sound(self.checked); }
+                    }
+                    CheckBox {
+                        text: root.tr.notify-full-charge;
+                        checked: root.notify-full-charge;
+                        toggled => { root.set-full-charge(self.checked); }
+                    }
+                    CheckBox {
+                        text: root.tr.autostart;
+                        checked: root.autostart;
+                        toggled => { root.set-autostart(self.checked); }
+                    }
+                    if root.hidden-count > 0: Button {
+                        text: root.tr.restore-hidden;
+                        clicked => { root.restore-hidden(); }
+                    }
+                    Button {
+                        text: root.tr.test-notification;
+                        clicked => { root.test-notification(); }
+                    }
+                    Button {
+                        text: root.tr.open-window;
+                        clicked => { root.open-details(); root.dismiss(); }
                     }
                 }
-                Text {
+                if !root.exit-menu: Text {
                     text: root.app-version;
                     color: root.text-muted;
                     font-size: 11px;
@@ -641,8 +657,17 @@ mod tests {
         update(&panel, &snapshot, &hidden, ResolvedTheme::Light, true);
         assert_eq!(panel.get_expanded_id(), "");
         assert_eq!(panel.get_hidden_count(), 1);
+        render();
+        let settings_height_with_hidden = panel.get_desired_height();
         update(&panel, &snapshot, &english, ResolvedTheme::Light, true);
         assert_eq!(panel.get_hidden_count(), 0);
+        render();
+        let settings_height_base = panel.get_desired_height();
+        assert!(
+            settings_height_with_hidden > settings_height_base,
+            "with_hidden={settings_height_with_hidden}, base={settings_height_base}"
+        );
+        assert!(settings_height_base > 500.0, "base={settings_height_base}");
         render();
         click(500.0, 100.0);
         assert!(dismiss.take());
