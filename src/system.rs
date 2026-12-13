@@ -1,8 +1,19 @@
-use crate::model::{Device, State, identify};
+use crate::{
+    Command, Event,
+    model::{Device, State, identify},
+};
 use anyhow::Result;
-use std::{collections::HashMap, fs, path::Path, time::Duration};
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 use zbus::{
-    blocking::{Connection, Proxy, connection::Builder},
+    MatchRule,
+    blocking::{Connection, MessageIterator, Proxy, connection::Builder, fdo::DBusProxy},
+    message::Type as MessageType,
     zvariant::{OwnedObjectPath, OwnedValue},
 };
 
@@ -35,6 +46,122 @@ pub fn scan(rows: &mut Vec<Device>, warnings: &mut Vec<String>) {
             }
         }
         Err(e) => warnings.push(format!("System D-Bus unavailable: {e}")),
+    }
+}
+
+const WATCHER_DEBOUNCE: Duration = Duration::from_millis(500);
+const WATCHER_MAX_DELAY: Duration = Duration::from_secs(2);
+
+/// Listens for UPower, BlueZ, and sleep-resume signals on the system bus and triggers debounced refreshes.
+pub fn spawn_watcher(event_tx: mpsc::Sender<Event>) {
+    let Ok(connection) = Builder::system().and_then(|b| b.method_timeout(Duration::from_secs(3)).build()) else {
+        return;
+    };
+    spawn_watcher_on(connection, event_tx, WATCHER_DEBOUNCE, WATCHER_MAX_DELAY);
+}
+
+fn spawn_watcher_on(
+    connection: Connection,
+    event_tx: mpsc::Sender<Event>,
+    debounce: Duration,
+    max_delay: Duration,
+) {
+    let (signal_tx, signal_rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        while signal_rx.recv().is_ok() {
+            let deadline = Instant::now() + max_delay;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match signal_rx.recv_timeout(debounce.min(remaining)) {
+                    Ok(()) => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+            if event_tx.send(Event::Command(Command::Refresh)).is_err() {
+                return;
+            }
+        }
+    });
+
+    std::thread::spawn(move || {
+        let Ok(dbus) = DBusProxy::new(&connection) else { return; };
+        let rules = [
+            MatchRule::builder()
+                .msg_type(MessageType::Signal)
+                .interface("org.freedesktop.UPower")
+                .map(|b| b.build()),
+            MatchRule::builder()
+                .msg_type(MessageType::Signal)
+                .interface("org.freedesktop.DBus.Properties")
+                .and_then(|b| b.member("PropertiesChanged"))
+                .and_then(|b| b.arg(0, "org.freedesktop.UPower.Device"))
+                .map(|b| b.build()),
+            MatchRule::builder()
+                .msg_type(MessageType::Signal)
+                .interface("org.freedesktop.DBus.Properties")
+                .and_then(|b| b.member("PropertiesChanged"))
+                .and_then(|b| b.arg(0, "org.bluez.Device1"))
+                .map(|b| b.build()),
+            MatchRule::builder()
+                .msg_type(MessageType::Signal)
+                .interface("org.freedesktop.DBus.Properties")
+                .and_then(|b| b.member("PropertiesChanged"))
+                .and_then(|b| b.arg(0, "org.bluez.Battery1"))
+                .map(|b| b.build()),
+            MatchRule::builder()
+                .msg_type(MessageType::Signal)
+                .interface("org.freedesktop.DBus.ObjectManager")
+                .and_then(|b| b.sender("org.bluez"))
+                .map(|b| b.build()),
+            MatchRule::builder()
+                .msg_type(MessageType::Signal)
+                .interface("org.freedesktop.login1.Manager")
+                .and_then(|b| b.member("PrepareForSleep"))
+                .map(|b| b.build()),
+        ];
+        for rule in rules.into_iter().flatten() {
+            let _ = dbus.add_match_rule(rule);
+        }
+        for message in MessageIterator::from(&connection) {
+            let Ok(message) = message else { break; };
+            if should_refresh_for_signal(&message) && signal_tx.send(()).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+fn should_refresh_for_signal(message: &zbus::Message) -> bool {
+    let header = message.header();
+    if header.message_type() != MessageType::Signal {
+        return false;
+    }
+    let interface = header.interface().map(|i| i.as_str());
+    let member = header.member().map(|m| m.as_str());
+    match (interface, member) {
+        (Some("org.freedesktop.UPower"), Some("DeviceAdded" | "DeviceRemoved")) => true,
+        (Some("org.freedesktop.DBus.ObjectManager"), Some("InterfacesAdded" | "InterfacesRemoved")) => true,
+        (Some("org.freedesktop.DBus.Properties"), Some("PropertiesChanged")) => {
+            let Ok((changed_iface, _, _)) = message
+                .body()
+                .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+            else {
+                return false;
+            };
+            matches!(
+                changed_iface.as_str(),
+                "org.freedesktop.UPower.Device" | "org.bluez.Device1" | "org.bluez.Battery1"
+            )
+        }
+        (Some("org.freedesktop.login1.Manager"), Some("PrepareForSleep")) => {
+            // Trigger refresh only on resume (active == false), not when entering sleep.
+            message.body().deserialize::<bool>().is_ok_and(|going_to_sleep| !going_to_sleep)
+        }
+        _ => false,
     }
 }
 
@@ -396,5 +523,72 @@ mod tests {
         system_device(&mut rows, "auto-sysfs-1", "Logitech MX Master 3S");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "Logitech MX Master 3S");
+    }
+
+    #[test]
+    fn dbus_watcher_refreshes_on_resume_and_device_signals_and_debounces_bursts() -> Result<()> {
+        use std::{
+            io::{BufRead, BufReader},
+            process::{Command as ProcessCommand, Stdio},
+        };
+        struct Bus(std::process::Child);
+        impl Drop for Bus {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let address_arg = format!(
+            "--address=unix:abstract=battery-life-sys-test-{}",
+            std::process::id()
+        );
+        let mut bus = Bus(ProcessCommand::new("dbus-daemon")
+            .args(["--session", "--nofork", &address_arg, "--print-address=1"])
+            .stdout(Stdio::piped())
+            .spawn()?);
+        let mut address = String::new();
+        BufReader::new(bus.0.stdout.as_mut().unwrap()).read_line(&mut address)?;
+        let address = address.trim().to_owned();
+
+        let watcher_conn = Builder::address(address.as_str())?
+            .method_timeout(Duration::from_secs(3))
+            .build()?;
+        let emitter_conn = Builder::address(address.as_str())?
+            .method_timeout(Duration::from_secs(3))
+            .build()?;
+        let (tx, rx) = mpsc::channel();
+        spawn_watcher_on(watcher_conn, tx, Duration::from_millis(80), Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(120));
+
+        // Entering sleep must not trigger a refresh.
+        emitter_conn.emit_signal(
+            None::<&str>,
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+            &(true,),
+        )?;
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+
+        // Burst of resume + UPower signals should coalesce into a single refresh.
+        emitter_conn.emit_signal(
+            None::<&str>,
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+            &(false,),
+        )?;
+        let empty_props: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
+        let empty_invalid: Vec<&str> = Vec::new();
+        emitter_conn.emit_signal(
+            None::<&str>,
+            "/org/freedesktop/UPower/devices/mouse_0",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            &("org.freedesktop.UPower.Device", empty_props, empty_invalid),
+        )?;
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Event::Command(Command::Refresh))));
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        Ok(())
     }
 }

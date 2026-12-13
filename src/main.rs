@@ -38,8 +38,10 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    fn visible_devices(&self) -> impl Iterator<Item = &Device> {
-        self.devices.iter().filter(|device| device.state != State::Missing)
+    pub fn visible_devices<'a>(&'a self, appearance: &'a Appearance) -> impl Iterator<Item = &'a Device> {
+        self.devices
+            .iter()
+            .filter(|device| device.state != State::Missing && !appearance.is_hidden(&device.id))
     }
 }
 
@@ -68,8 +70,13 @@ pub enum Command {
     SetLanguage(i18n::Language),
     SetThreshold(u8),
     SetSound(bool),
+    SetNotifyFullCharge(bool),
+    SetPollInterval(u16),
     SetAutostart(bool),
     ToggleMute(String),
+    HideDevice(String),
+    RestoreHiddenDevices,
+    RenameDevice(String, String),
     ForgetDevice(String),
     TogglePanel(i32, i32),
     ContextMenu(i32, i32),
@@ -110,7 +117,8 @@ impl BatteryTray {
     }
 
     pub fn icon_name(&self) -> String {
-        let level = TrayLevel::from_devices(&self.snapshot.devices);
+        let visible: Vec<_> = self.snapshot.visible_devices(&self.appearance).cloned().collect();
+        let level = TrayLevel::from_devices_with_threshold(&visible, self.appearance.visual_low_threshold());
         if self.icon_theme_path.is_empty() {
             return level.fallback_system_icon().into();
         }
@@ -119,10 +127,17 @@ impl BatteryTray {
 
     pub fn tool_tip(&self) -> ToolTip {
         let lang = self.appearance.language.resolve();
+        let low_threshold = self.appearance.visual_low_threshold();
         let description = self
             .snapshot
-            .visible_devices()
-            .map(|device| format!("{}: {}", lang.device_name(&device.name), device.label(lang)))
+            .visible_devices(&self.appearance)
+            .map(|device| {
+                format!(
+                    "{}: {}",
+                    self.appearance.display_name(device, lang),
+                    device.label_at(lang, low_threshold)
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n");
         ToolTip {
@@ -147,10 +162,10 @@ fn print_help() {
     let version = env!("CARGO_PKG_VERSION");
     match i18n::Language::System.resolve() {
         i18n::ResolvedLanguage::Russian => println!(
-            "Battery Life {version}\n\nБез аргументов: значок в системном трее KDE.\n  --window             Также открыть окно подробностей\n  --once               Прочитать заряд и вывести JSON, без GUI\n  --diagnose           Вывести JSON со снимком и HID-инвентаризацией\n  --print-udev-rules   Вывести правила доступа для поддерживаемых устройств\n  --version            Версия\n\nИнтервал обновления: 30 секунд. Отсутствие данных не означает 0%."
+            "Battery Life {version}\n\nБез аргументов: значок в системном трее KDE.\n  --window             Также открыть окно подробностей\n  --once               Прочитать заряд и вывести JSON, без GUI\n  --diagnose           Вывести JSON со снимком и HID-инвентаризацией\n  --print-udev-rules   Вывести правила доступа для поддерживаемых устройств\n  --version            Версия\n\nИнтервал обновления по умолчанию: 30 секунд (настраивается). Отсутствие данных не означает 0%."
         ),
         i18n::ResolvedLanguage::English => println!(
-            "Battery Life {version}\n\nNo arguments: run in the KDE Plasma system tray.\n  --window             Also open the details window\n  --once               Read battery levels and print JSON without GUI\n  --diagnose           Print JSON snapshot and HID inventory\n  --print-udev-rules   Print udev rules for supported devices\n  --version            Print version\n\nPolling interval: 30 seconds. Missing data does not mean 0%."
+            "Battery Life {version}\n\nNo arguments: run in the KDE Plasma system tray.\n  --window             Also open the details window\n  --once               Read battery levels and print JSON without GUI\n  --diagnose           Print JSON snapshot and HID inventory\n  --print-udev-rules   Print udev rules for supported devices\n  --version            Print version\n\nDefault polling interval: 30 seconds (configurable). Missing data does not mean 0%."
         ),
     }
 }
@@ -296,7 +311,8 @@ fn monitor(
         return;
     };
     let panel = panel::Panel::start(sender.clone());
-    let scan_tx = spawn_scanner(sender);
+    let scan_tx = spawn_scanner(sender.clone());
+    system::spawn_watcher(sender);
     let history_path = history::state_path();
     let mut history = history_path
         .as_deref()
@@ -309,18 +325,29 @@ fn monitor(
         .unwrap_or_default();
     let mut history_dirty = false;
     let mut alerts = LowBatteryAlerts::default();
+    if let Err(error) = autostart::sync_if_enabled() {
+        eprintln!("Battery Life: could not refresh autostart entry: {error:#}");
+    }
     let mut autostart_enabled = autostart::is_enabled();
     let mut system_theme = theme::detect_system_theme(Some(&session));
     let mut resolved_theme = appearance.theme.resolve(system_theme);
 
+    // Populate localized UI strings and settings before the first hardware scan completes.
+    panel.send(panel::Message::Update(
+        snapshot.clone(),
+        appearance.clone(),
+        resolved_theme,
+        autostart_enabled,
+    ));
+
     let _ = scan_tx.send(());
-    let mut next_scan = Instant::now() + Duration::from_secs(30);
+    let mut next_scan = Instant::now() + appearance.poll_interval();
 
     loop {
         match rx.recv_timeout(next_scan.saturating_duration_since(Instant::now())) {
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let _ = scan_tx.send(());
-                next_scan = Instant::now() + Duration::from_secs(30);
+                next_scan = Instant::now() + appearance.poll_interval();
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Ok(Event::Snapshot(mut next_snapshot)) => {
@@ -349,7 +376,7 @@ fn monitor(
                 if handle.update(|tray| tray.snapshot = snapshot.clone()).is_none() {
                     return;
                 }
-                next_scan = Instant::now() + Duration::from_secs(30);
+                next_scan = Instant::now() + appearance.poll_interval();
             }
             Ok(Event::Command(command)) => match command {
                 Command::Refresh => {
@@ -392,6 +419,7 @@ fn monitor(
                     }
                 },
                 Command::ForgetDevice(id) => {
+                    alerts.forget(&id);
                     if history.forget(&id) {
                         history_dirty = true;
                         if let Some(path) = history_path.as_deref() {
@@ -403,7 +431,10 @@ fn monitor(
                             }
                         }
                     }
-                    if appearance.muted_devices.remove(&id) {
+                    let mut prefs_changed = appearance.muted_devices.remove(&id);
+                    prefs_changed |= appearance.hidden_devices.remove(&id);
+                    prefs_changed |= appearance.custom_names.remove(&id).is_some();
+                    if prefs_changed {
                         let _ = appearance.save();
                     }
                     if id.starts_with("auto-") {
@@ -432,7 +463,13 @@ fn monitor(
                 | Command::SetLanguage(_)
                 | Command::SetThreshold(_)
                 | Command::SetSound(_)
-                | Command::ToggleMute(_) => {
+                | Command::SetNotifyFullCharge(_)
+                | Command::SetPollInterval(_)
+                | Command::ToggleMute(_)
+                | Command::HideDevice(_)
+                | Command::RestoreHiddenDevices
+                | Command::RenameDevice(_, _) => {
+                    let mut recheck_alerts = false;
                     match command {
                         Command::SetOrientation(value) => appearance.orientation = value,
                         Command::SetStyle(value) => appearance.style = value,
@@ -442,14 +479,40 @@ fn monitor(
                             resolved_theme = appearance.theme.resolve(system_theme);
                         }
                         Command::SetLanguage(value) => appearance.language = value,
-                        Command::SetThreshold(value) => appearance.notification_threshold = value,
+                        Command::SetThreshold(value) => {
+                            appearance.notification_threshold = value;
+                            recheck_alerts = true;
+                        }
                         Command::SetSound(value) => appearance.notification_sound = value,
+                        Command::SetNotifyFullCharge(value) => {
+                            appearance.notify_full_charge = value;
+                            recheck_alerts = true;
+                        }
+                        Command::SetPollInterval(value) => {
+                            appearance.poll_interval_secs = value;
+                            next_scan = Instant::now() + appearance.poll_interval();
+                        }
                         Command::ToggleMute(id) => {
                             if !appearance.muted_devices.remove(&id) {
                                 appearance.muted_devices.insert(id);
+                            } else {
+                                recheck_alerts = true;
                             }
                         }
+                        Command::HideDevice(id) => {
+                            appearance.hidden_devices.insert(id);
+                        }
+                        Command::RestoreHiddenDevices => {
+                            appearance.hidden_devices.clear();
+                            recheck_alerts = true;
+                        }
+                        Command::RenameDevice(id, name) => {
+                            appearance.set_custom_name(id, &name);
+                        }
                         _ => unreachable!(),
+                    }
+                    if recheck_alerts {
+                        alerts.update(&snapshot.devices, &session, &appearance);
                     }
                     let _ = handle.update(|tray| tray.appearance = appearance.clone());
                     panel.send(panel::Message::Update(

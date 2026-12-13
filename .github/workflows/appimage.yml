@@ -28,7 +28,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends desktop-file-utils libfontconfig1-dev squashfs-tools zsync
-          rustup toolchain install 1.99.1 --profile minimal
+          rustup toolchain install 1.99.1 --profile minimal --component clippy
           rustup default 1.99.1
       - name: Cache Cargo dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -77,6 +77,7 @@ jobs:
           PYTHON
       - name: Test and build
         run: |
+          cargo clippy --all-targets --locked -- -D warnings
           cargo test --release --locked
           cargo build --release --locked
           desktop-file-validate packaging/battery-life.desktop

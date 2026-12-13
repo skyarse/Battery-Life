@@ -3,7 +3,7 @@ use crate::{
     tray_icon::Appearance,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -11,14 +11,30 @@ use zbus::{blocking::Connection, zvariant::Value};
 
 const REMINDER_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AlertKind {
+    Low,
+    Full,
+}
+
 #[derive(Default)]
 pub struct LowBatteryAlerts {
     last_notified: HashMap<String, Instant>,
+    seen_charging_below_full: HashSet<String>,
+    notified_full: HashSet<String>,
 }
 
 impl LowBatteryAlerts {
+    pub fn forget(&mut self, id: &str) {
+        self.last_notified.remove(id);
+        self.seen_charging_below_full.remove(id);
+        self.notified_full.remove(id);
+    }
+
     pub fn update(&mut self, devices: &[Device], session: &Connection, appearance: &Appearance) {
-        self.check(devices, Instant::now(), appearance, |device| send(session, device, appearance));
+        self.check(devices, Instant::now(), appearance, |device, kind| {
+            send(session, device, appearance, kind)
+        });
     }
 
     fn check(
@@ -26,13 +42,42 @@ impl LowBatteryAlerts {
         devices: &[Device],
         now: Instant,
         appearance: &Appearance,
-        mut notify: impl FnMut(&Device) -> zbus::Result<()>,
+        mut notify: impl FnMut(&Device, AlertKind) -> zbus::Result<()>,
     ) {
-        if appearance.notification_threshold == 0 {
-            return;
-        }
         for device in devices {
-            if device.state != State::Ready || appearance.muted_devices.contains(&device.id) {
+            if device.state != State::Ready {
+                continue;
+            }
+            let suppressed =
+                appearance.is_hidden(&device.id) || appearance.muted_devices.contains(&device.id);
+
+            // Track charging transitions even if full-charge alerts are toggled on mid-charge.
+            let is_full = device.is_full_battery();
+            if device.charging == Some(true) && !is_full {
+                self.seen_charging_below_full.insert(device.id.clone());
+                self.notified_full.remove(&device.id);
+            } else if !is_full {
+                self.notified_full.remove(&device.id);
+                if device.charging == Some(false) {
+                    self.seen_charging_below_full.remove(&device.id);
+                }
+            } else if appearance.notify_full_charge
+                && !suppressed
+                && self.seen_charging_below_full.contains(&device.id)
+                && !self.notified_full.contains(&device.id)
+            {
+                match notify(device, AlertKind::Full) {
+                    Ok(()) => {
+                        self.notified_full.insert(device.id.clone());
+                        self.seen_charging_below_full.remove(&device.id);
+                    }
+                    Err(error) => {
+                        eprintln!("Failed to send full-charge notification for {}: {error}", device.name);
+                    }
+                }
+            }
+
+            if appearance.notification_threshold == 0 || suppressed {
                 continue;
             }
             let due = self
@@ -41,7 +86,7 @@ impl LowBatteryAlerts {
                 .is_none_or(|last| now.saturating_duration_since(*last) >= REMINDER_INTERVAL);
             let low = device.is_low_battery_at(appearance.notification_threshold);
             if low && due {
-                match notify(device) {
+                match notify(device, AlertKind::Low) {
                     Ok(()) => {
                         self.last_notified.insert(device.id.clone(), now);
                     }
@@ -52,23 +97,41 @@ impl LowBatteryAlerts {
     }
 }
 
-fn send(session: &Connection, device: &Device, appearance: &Appearance) -> zbus::Result<()> {
+fn send(
+    session: &Connection,
+    device: &Device,
+    appearance: &Appearance,
+    kind: AlertKind,
+) -> zbus::Result<()> {
     let lang = appearance.language.resolve();
-    let body = format!("{} — {}", lang.device_name(&device.name), device.label(lang));
-    send_notification(session, lang.t("notif_low_summary"), &body, appearance.notification_sound)
+    let display_name = appearance.display_name(device, lang);
+    let label = device.label_at(lang, appearance.visual_low_threshold());
+    let body = format!("{display_name} — {label}");
+    let (summary, icon) = match kind {
+        AlertKind::Low => (lang.t("notif_low_summary"), "battery-caution-symbolic"),
+        AlertKind::Full => (lang.t("notif_full_summary"), "battery-full-charged-symbolic"),
+    };
+    send_notification(session, icon, summary, &body, appearance.notification_sound)
 }
 
 pub fn send_test(session: &Connection, appearance: &Appearance) -> zbus::Result<()> {
     let lang = appearance.language.resolve();
     send_notification(
         session,
+        "battery-caution-symbolic",
         lang.t("notif_test_summary"),
         lang.t("notif_test_body"),
         appearance.notification_sound,
     )
 }
 
-fn send_notification(session: &Connection, summary: &str, body: &str, with_sound: bool) -> zbus::Result<()> {
+fn send_notification(
+    session: &Connection,
+    icon: &str,
+    summary: &str,
+    body: &str,
+    with_sound: bool,
+) -> zbus::Result<()> {
     let sound = with_sound.then(sound_path).flatten();
     let mut hints = HashMap::from([
         ("desktop-entry", Value::from("battery-life")),
@@ -91,7 +154,7 @@ fn send_notification(session: &Connection, summary: &str, body: &str, with_sound
         &(
             "Battery Life",
             0u32,
-            "battery-caution-symbolic",
+            icon,
             summary,
             body,
             Vec::<&str>::new(),
@@ -158,7 +221,8 @@ mod tests {
                 std::slice::from_ref(&device),
                 start + Duration::from_secs(elapsed),
                 &appearance,
-                |_| {
+                |_, kind| {
+                    assert_eq!(kind, AlertKind::Low);
                     sent += 1;
                     Ok(())
                 },
@@ -168,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn respects_disabled_threshold_custom_threshold_and_muted_devices() {
+    fn respects_disabled_threshold_custom_threshold_muted_and_hidden_devices() {
         let mut alerts = LowBatteryAlerts::default();
         let mut device = Device::new("mouse", "Mouse", "");
         device.reading(Some(18), None, Some(false), false, "test");
@@ -176,20 +240,84 @@ mod tests {
         let mut sent = 0;
 
         let disabled = Appearance { notification_threshold: 0, ..Appearance::default() };
-        alerts.check(std::slice::from_ref(&device), now, &disabled, |_| { sent += 1; Ok(()) });
+        alerts.check(std::slice::from_ref(&device), now, &disabled, |_, _| { sent += 1; Ok(()) });
         assert_eq!(sent, 0);
 
         let mut muted = Appearance::default();
         muted.muted_devices.insert("mouse".into());
-        alerts.check(std::slice::from_ref(&device), now, &muted, |_| { sent += 1; Ok(()) });
+        alerts.check(std::slice::from_ref(&device), now, &muted, |_, _| { sent += 1; Ok(()) });
+        assert_eq!(sent, 0);
+
+        let mut hidden = Appearance::default();
+        hidden.hidden_devices.insert("mouse".into());
+        alerts.check(std::slice::from_ref(&device), now, &hidden, |_, _| { sent += 1; Ok(()) });
         assert_eq!(sent, 0);
 
         let low_threshold = Appearance { notification_threshold: 15, ..Appearance::default() };
-        alerts.check(std::slice::from_ref(&device), now, &low_threshold, |_| { sent += 1; Ok(()) });
+        alerts.check(std::slice::from_ref(&device), now, &low_threshold, |_, _| { sent += 1; Ok(()) });
         assert_eq!(sent, 0);
 
         let custom = Appearance { notification_threshold: 20, ..Appearance::default() };
-        alerts.check(std::slice::from_ref(&device), now, &custom, |_| { sent += 1; Ok(()) });
+        alerts.check(std::slice::from_ref(&device), now, &custom, |_, _| { sent += 1; Ok(()) });
         assert_eq!(sent, 1);
+    }
+
+    #[test]
+    fn full_charge_alert_fires_once_after_charging_and_ignores_already_full_devices() {
+        let mut alerts = LowBatteryAlerts::default();
+        let appearance = Appearance { notify_full_charge: true, ..Appearance::default() };
+        let mut device = Device::new("headset", "MCHOSE V9 PRO", "");
+        let now = Instant::now();
+        let mut full_sent = 0;
+
+        // Already at 100% without having been seen charging must not alert.
+        device.reading(Some(100), None, Some(false), false, "test");
+        alerts.check(std::slice::from_ref(&device), now, &appearance, |_, kind| {
+            if kind == AlertKind::Full {
+                full_sent += 1;
+            }
+            Ok(())
+        });
+        assert_eq!(full_sent, 0);
+
+        // Seen charging (even without percentage, like MCHOSE), then reaching 100% alerts once.
+        device.reading(None, None, Some(true), false, "test");
+        alerts.check(std::slice::from_ref(&device), now + Duration::from_secs(10), &appearance, |_, kind| {
+            if kind == AlertKind::Full {
+                full_sent += 1;
+            }
+            Ok(())
+        });
+        assert_eq!(full_sent, 0);
+
+        device.reading(Some(100), None, Some(false), false, "test");
+        alerts.check(std::slice::from_ref(&device), now + Duration::from_secs(20), &appearance, |_, kind| {
+            if kind == AlertKind::Full {
+                full_sent += 1;
+            }
+            Ok(())
+        });
+        assert_eq!(full_sent, 1);
+
+        // Repeated 100% polls must not repeat the full-charge alert.
+        alerts.check(std::slice::from_ref(&device), now + Duration::from_secs(50), &appearance, |_, kind| {
+            if kind == AlertKind::Full {
+                full_sent += 1;
+            }
+            Ok(())
+        });
+        assert_eq!(full_sent, 1);
+
+        // Discharging then charging again re-arms the alert.
+        device.reading(Some(80), None, Some(true), false, "test");
+        alerts.check(std::slice::from_ref(&device), now + Duration::from_secs(80), &appearance, |_, _| Ok(()));
+        device.reading(Some(100), None, Some(true), false, "test");
+        alerts.check(std::slice::from_ref(&device), now + Duration::from_secs(110), &appearance, |_, kind| {
+            if kind == AlertKind::Full {
+                full_sent += 1;
+            }
+            Ok(())
+        });
+        assert_eq!(full_sent, 2);
     }
 }

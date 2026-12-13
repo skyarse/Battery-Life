@@ -434,8 +434,8 @@ impl LineBufferProvider for ShmLines<'_> {
         render(scratch);
         let start = (line * self.width + range.start) * 4;
         let end = (line * self.width + range.end) * 4;
-        for (target, pixel) in self.canvas[start..end].chunks_exact_mut(4).zip(scratch) {
-            target.copy_from_slice(&[pixel.blue, pixel.green, pixel.red, pixel.alpha]);
+        for (target, pixel) in self.canvas[start..end].as_chunks_mut::<4>().0.iter_mut().zip(scratch) {
+            *target = [pixel.blue, pixel.green, pixel.red, pixel.alpha];
         }
     }
 }

@@ -14,6 +14,27 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
     set_enabled_in(&dir, enabled, &exec_path()?)
 }
 
+pub fn sync_if_enabled() -> Result<()> {
+    let Some(dir) = autostart_dir() else { return Ok(()); };
+    sync_if_enabled_in(&dir, &exec_path()?)
+}
+
+fn sync_if_enabled_in(dir: &Path, executable: &Path) -> Result<()> {
+    let primary = dir.join(ENTRY_NAME);
+    let legacy = dir.join(LEGACY_ENTRY_NAME);
+    if !entry_enabled(&primary) && !entry_enabled(&legacy) {
+        return Ok(());
+    }
+    let expected_exec = format!("Exec={}", format_exec(executable));
+    let primary_matches = fs::read_to_string(&primary)
+        .ok()
+        .is_some_and(|content| content.lines().any(|line| line.trim() == expected_exec));
+    if primary_matches && !legacy.exists() {
+        return Ok(());
+    }
+    set_enabled_in(dir, true, executable)
+}
+
 fn autostart_dir() -> Option<PathBuf> {
     env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -108,6 +129,14 @@ mod tests {
 
         set_enabled_in(&dir, false, Path::new("/unused"))?;
         assert!(!dir.join(ENTRY_NAME).exists());
+        sync_if_enabled_in(&dir, Path::new("/home/user/New/Battery-Life.AppImage"))?;
+        assert!(!dir.join(ENTRY_NAME).exists());
+
+        set_enabled_in(&dir, true, Path::new("/home/user/Old/Battery-Life.AppImage"))?;
+        sync_if_enabled_in(&dir, Path::new("/home/user/New Path/Battery-Life.AppImage"))?;
+        let refreshed = fs::read_to_string(dir.join(ENTRY_NAME))?;
+        assert!(refreshed.contains("Exec=\"/home/user/New Path/Battery-Life.AppImage\""));
+
         fs::remove_dir_all(&dir)?;
         Ok(())
     }

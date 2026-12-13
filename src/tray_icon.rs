@@ -1,13 +1,20 @@
 use crate::{
-    i18n::Language,
-    model::{Device, State},
+    i18n::{Language, ResolvedLanguage},
+    model::{Device, LOW_BATTERY_PERCENT, State},
     theme::ThemePreference,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Duration,
+};
 
 pub const DEFAULT_NOTIFICATION_THRESHOLD: u8 = 25;
 pub const THRESHOLD_OPTIONS: [u8; 7] = [0, 10, 15, 20, 25, 30, 40];
+pub const DEFAULT_POLL_INTERVAL_SECS: u16 = 30;
+pub const POLL_INTERVAL_OPTIONS: [u16; 4] = [15, 30, 60, 300];
+const MAX_CUSTOM_NAME_CHARS: usize = 80;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,14 +51,20 @@ pub enum TrayLevel {
 }
 
 impl TrayLevel {
+    #[cfg(test)]
     pub fn from_devices(devices: &[Device]) -> Self {
+        Self::from_devices_with_threshold(devices, LOW_BATTERY_PERCENT)
+    }
+
+    pub fn from_devices_with_threshold(devices: &[Device], low_threshold: u8) -> Self {
         let lowest = devices
             .iter()
             .filter(|d| d.state == State::Ready && d.charging != Some(true))
             .filter_map(Device::effective_percent)
             .min();
+        let low_cutoff = if low_threshold > 0 { low_threshold } else { LOW_BATTERY_PERCENT };
         match lowest {
-            Some(p) if p <= 15 => Self::Low,
+            Some(p) if p <= low_cutoff => Self::Low,
             Some(p) if p <= 50 => Self::Mid,
             Some(p) if p <= 85 => Self::High,
             Some(_) => Self::Full,
@@ -77,6 +90,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_poll_interval() -> u16 {
+    DEFAULT_POLL_INTERVAL_SECS
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct Appearance {
@@ -88,7 +105,15 @@ pub struct Appearance {
     pub notification_threshold: u8,
     #[serde(default = "default_true")]
     pub notification_sound: bool,
+    #[serde(default)]
+    pub notify_full_charge: bool,
+    #[serde(default = "default_poll_interval")]
+    pub poll_interval_secs: u16,
     pub muted_devices: BTreeSet<String>,
+    #[serde(default)]
+    pub hidden_devices: BTreeSet<String>,
+    #[serde(default)]
+    pub custom_names: BTreeMap<String, String>,
 }
 
 impl Default for Appearance {
@@ -100,7 +125,11 @@ impl Default for Appearance {
             theme: ThemePreference::System,
             notification_threshold: DEFAULT_NOTIFICATION_THRESHOLD,
             notification_sound: true,
+            notify_full_charge: false,
+            poll_interval_secs: DEFAULT_POLL_INTERVAL_SECS,
             muted_devices: BTreeSet::new(),
+            hidden_devices: BTreeSet::new(),
+            custom_names: BTreeMap::new(),
         }
     }
 }
@@ -125,13 +154,56 @@ impl Appearance {
                 return Self::default();
             }
         };
-        match serde_json::from_slice::<SavedAppearance>(&data) {
+        let mut loaded = match serde_json::from_slice::<SavedAppearance>(&data) {
             Ok(SavedAppearance::Current(appearance)) => appearance,
             Ok(SavedAppearance::OrientationOnly(orientation)) => Self { orientation, ..Self::default() },
             Err(error) => {
                 eprintln!("Battery Life: invalid settings file, using defaults: {error}");
                 Self::default()
             }
+        };
+        if !POLL_INTERVAL_OPTIONS.contains(&loaded.poll_interval_secs) {
+            loaded.poll_interval_secs = DEFAULT_POLL_INTERVAL_SECS;
+        }
+        loaded
+    }
+
+    pub fn visual_low_threshold(&self) -> u8 {
+        if self.notification_threshold > 0 {
+            self.notification_threshold
+        } else {
+            LOW_BATTERY_PERCENT
+        }
+    }
+
+    pub fn poll_interval(&self) -> Duration {
+        let secs = if POLL_INTERVAL_OPTIONS.contains(&self.poll_interval_secs) {
+            self.poll_interval_secs
+        } else {
+            DEFAULT_POLL_INTERVAL_SECS
+        };
+        Duration::from_secs(u64::from(secs))
+    }
+
+    pub fn is_hidden(&self, id: &str) -> bool {
+        self.hidden_devices.contains(id)
+    }
+
+    pub fn display_name(&self, device: &Device, lang: ResolvedLanguage) -> String {
+        self.custom_names
+            .get(&device.id)
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| lang.device_name(&device.name))
+    }
+
+    pub fn set_custom_name(&mut self, id: String, name: &str) {
+        let trimmed: String = name.trim().chars().take(MAX_CUSTOM_NAME_CHARS).collect();
+        if trimmed.is_empty() {
+            self.custom_names.remove(&id);
+        } else {
+            self.custom_names.insert(id, trimmed);
         }
     }
 
@@ -191,6 +263,27 @@ mod tests {
         assert_eq!(TrayLevel::from_devices(&[high.clone(), charging_low]), TrayLevel::Full);
         assert_eq!(TrayLevel::from_devices(&[high, mid]), TrayLevel::Mid);
         assert_eq!(TrayLevel::from_devices(&[]), TrayLevel::High);
+
+        let mut twenty_two = Device::new("d", "Mouse", "");
+        twenty_two.reading(Some(22), None, Some(false), false, "test");
+        assert_eq!(TrayLevel::from_devices_with_threshold(&[twenty_two.clone()], 25), TrayLevel::Low);
+        assert_eq!(TrayLevel::from_devices_with_threshold(&[twenty_two], 15), TrayLevel::Mid);
+    }
+
+    #[test]
+    fn custom_names_hidden_devices_and_thresholds_behave_consistently() {
+        let mut appearance = Appearance::default();
+        assert_eq!(appearance.visual_low_threshold(), 25);
+        appearance.notification_threshold = 0;
+        assert_eq!(appearance.visual_low_threshold(), LOW_BATTERY_PERCENT);
+        assert_eq!(appearance.poll_interval(), Duration::from_secs(30));
+
+        let device = Device::new("auto-bt-1", "Bluetooth device", "");
+        assert_eq!(appearance.display_name(&device, ResolvedLanguage::Russian), "Устройство Bluetooth");
+        appearance.set_custom_name(device.id.clone(), "  Рабочие наушники  ");
+        assert_eq!(appearance.display_name(&device, ResolvedLanguage::English), "Рабочие наушники");
+        appearance.set_custom_name(device.id.clone(), "   ");
+        assert_eq!(appearance.display_name(&device, ResolvedLanguage::English), "Bluetooth device");
     }
 
     #[test]
