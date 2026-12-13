@@ -302,7 +302,7 @@ impl State {
         Ok(())
     }
 
-    fn update_geometry(&mut self) {
+    fn update_geometry(&mut self) -> bool {
         let desired_height = self.ui.get_desired_height().ceil() as i32;
         let available = (self.width as i32, self.height as i32);
         let (px, py, panel_width, panel_height) = if self.ui.get_exit_menu() {
@@ -311,7 +311,7 @@ impl State {
             popup_geometry(self.output_size, available, self.position, desired_height)
         };
         if self.panel_geometry == Some((px, py, panel_width, panel_height)) {
-            return;
+            return false;
         }
         self.panel_geometry = Some((px, py, panel_width, panel_height));
         self.ui.set_panel_x(0.0);
@@ -323,6 +323,7 @@ impl State {
             panel_height as u32 * self.scale as u32,
         ));
         self.ui.window().request_redraw();
+        true
     }
 
     fn close(&mut self) {
@@ -348,25 +349,42 @@ impl State {
         if self.frame_pending {
             return Ok(());
         }
-        let Some(layer) = &self.layer else { return Ok(()); };
-        let Some(child) = &self.child else { return Ok(()); };
+        let Some(layer_surface) = self.layer.as_ref().map(|layer| layer.wl_surface().clone()) else {
+            return Ok(());
+        };
+        if self.child.is_none() {
+            return Ok(());
+        }
         if self.pool.is_none() {
             self.pool = Some(SlotPool::new(64, &self.shm)?);
         }
-        let pool = self.pool.as_mut().unwrap();
         let background_changed = !self.background_attached;
         if background_changed {
+            let pool = self.pool.as_mut().unwrap();
             let (buffer, canvas) = pool.create_buffer(1, 1, 4, wl_shm::Format::Argb8888)?;
             canvas.fill(0);
-            layer.wl_surface().damage_buffer(0, 0, 1, 1);
-            buffer.attach_to(layer.wl_surface())?;
+            layer_surface.damage_buffer(0, 0, 1, 1);
+            buffer.attach_to(&layer_surface)?;
             self.background_attached = true;
         }
-        let size = self.window.size();
+        let mut size = self.window.size();
         let mut frame = None;
-        self.window.draw_if_needed(|renderer| {
-            frame = Some(render_frame(renderer, pool, size));
-        });
+        {
+            let pool = self.pool.as_mut().unwrap();
+            self.window.draw_if_needed(|renderer| {
+                frame = Some(render_frame(renderer, pool, size));
+            });
+        }
+        // Conditional Slint subtrees update preferred-height during layout; re-render once if the panel resized.
+        if self.update_geometry() {
+            size = self.window.size();
+            let pool = self.pool.as_mut().unwrap();
+            self.window.draw_if_needed(|renderer| {
+                frame = Some(render_frame(renderer, pool, size));
+            });
+        }
+        let layer = self.layer.as_ref().unwrap();
+        let child = self.child.as_ref().unwrap();
         if let Some(buffer) = frame.transpose()? {
             let (px, py, _, _) = self.panel_geometry.unwrap();
             child.subsurface.set_position(px, py);
@@ -434,8 +452,8 @@ impl LineBufferProvider for ShmLines<'_> {
         render(scratch);
         let start = (line * self.width + range.start) * 4;
         let end = (line * self.width + range.end) * 4;
-        for (target, pixel) in self.canvas[start..end].chunks_exact_mut(4).zip(scratch) {
-            target.copy_from_slice(&[pixel.blue, pixel.green, pixel.red, pixel.alpha]);
+        for (target, pixel) in self.canvas[start..end].as_chunks_mut::<4>().0.iter_mut().zip(scratch) {
+            *target = [pixel.blue, pixel.green, pixel.red, pixel.alpha];
         }
     }
 }
@@ -835,11 +853,17 @@ impl PointerHandler for State {
                         WindowEvent::PointerReleased { position, button }
                     }
                 }
-                PointerEventKind::Axis { horizontal, vertical, .. } => WindowEvent::PointerScrolled {
-                    position,
-                    delta_x: -(horizontal.absolute as f32),
-                    delta_y: -(vertical.absolute as f32),
-                },
+                PointerEventKind::Axis { horizontal, vertical, .. } => {
+                    // Settings fits without scrolling; ignore wheel input so focused ComboBoxes do not change unexpectedly.
+                    if self.ui.get_settings() {
+                        continue;
+                    }
+                    WindowEvent::PointerScrolled {
+                        position,
+                        delta_x: -(horizontal.absolute as f32),
+                        delta_y: -(vertical.absolute as f32),
+                    }
+                }
             };
             self.window.dispatch_event(input);
         }

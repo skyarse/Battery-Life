@@ -17,6 +17,10 @@ pub struct LowBatteryAlerts {
 }
 
 impl LowBatteryAlerts {
+    pub fn forget(&mut self, id: &str) {
+        self.last_notified.remove(id);
+    }
+
     pub fn update(&mut self, devices: &[Device], session: &Connection, appearance: &Appearance) {
         self.check(devices, Instant::now(), appearance, |device| send(session, device, appearance));
     }
@@ -32,7 +36,10 @@ impl LowBatteryAlerts {
             return;
         }
         for device in devices {
-            if device.state != State::Ready || appearance.muted_devices.contains(&device.id) {
+            if device.state != State::Ready
+                || appearance.is_hidden(&device.id)
+                || appearance.muted_devices.contains(&device.id)
+            {
                 continue;
             }
             let due = self
@@ -54,7 +61,9 @@ impl LowBatteryAlerts {
 
 fn send(session: &Connection, device: &Device, appearance: &Appearance) -> zbus::Result<()> {
     let lang = appearance.language.resolve();
-    let body = format!("{} — {}", lang.device_name(&device.name), device.label(lang));
+    let display_name = appearance.display_name(device, lang);
+    let label = device.label_at(lang, appearance.visual_low_threshold());
+    let body = format!("{display_name} — {label}");
     send_notification(session, lang.t("notif_low_summary"), &body, appearance.notification_sound)
 }
 
@@ -168,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn respects_disabled_threshold_custom_threshold_and_muted_devices() {
+    fn respects_disabled_threshold_custom_threshold_muted_and_hidden_devices() {
         let mut alerts = LowBatteryAlerts::default();
         let mut device = Device::new("mouse", "Mouse", "");
         device.reading(Some(18), None, Some(false), false, "test");
@@ -182,6 +191,11 @@ mod tests {
         let mut muted = Appearance::default();
         muted.muted_devices.insert("mouse".into());
         alerts.check(std::slice::from_ref(&device), now, &muted, |_| { sent += 1; Ok(()) });
+        assert_eq!(sent, 0);
+
+        let mut hidden = Appearance::default();
+        hidden.hidden_devices.insert("mouse".into());
+        alerts.check(std::slice::from_ref(&device), now, &hidden, |_| { sent += 1; Ok(()) });
         assert_eq!(sent, 0);
 
         let low_threshold = Appearance { notification_threshold: 15, ..Appearance::default() };

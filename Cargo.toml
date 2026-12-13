@@ -1,6 +1,6 @@
 [package]
 name = "battery-life"
-version = "0.1.20"
+version = "1.0.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 description = "Wireless device battery levels in the KDE Plasma system tray on Wayland"

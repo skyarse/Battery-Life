@@ -228,9 +228,16 @@ mod tests {
         use std::{
             io::{BufRead, BufReader},
             process::{Command as ProcessCommand, Stdio},
+            sync::atomic::{AtomicU64, Ordering},
         };
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let address_arg = format!(
+            "--address=unix:abstract=battery-life-tray-test-{}-{seq}",
+            std::process::id()
+        );
         let mut bus = Bus(ProcessCommand::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address=1"])
+            .args(["--session", "--nofork", &address_arg, "--print-address=1"])
             .stdout(Stdio::piped())
             .spawn()?);
         let mut address = String::new();

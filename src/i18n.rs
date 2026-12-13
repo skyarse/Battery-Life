@@ -84,6 +84,14 @@ impl ResolvedLanguage {
         text
     }
 
+    pub fn format_interval(self, seconds: u16) -> String {
+        if seconds.is_multiple_of(60) {
+            self.t_fmt("interval_minutes", &[("value", (seconds / 60).to_string())])
+        } else {
+            self.t_fmt("interval_seconds", &[("value", seconds.to_string())])
+        }
+    }
+
     /// Translates only known generic fallback device names; user/hardware device names are never altered.
     pub fn device_name(self, name: &str) -> String {
         match name {
@@ -111,10 +119,10 @@ impl ResolvedLanguage {
         }
         let en = en_catalog();
         let ru = ru_catalog();
-        if let Some(key) = en.iter().find_map(|(k, v)| (v == text).then_some(k)) {
-            if let Some(translated) = ru.get(key) {
-                return translated.clone();
-            }
+        if let Some(key) = en.iter().find_map(|(k, v)| (v == text).then_some(k))
+            && let Some(translated) = ru.get(key)
+        {
+            return translated.clone();
         }
         // Handle composed detail messages with prefix/suffix or dynamic context.
         let prefix_en = en.get("detail_last_known_prefix").map(String::as_str).unwrap_or("");
@@ -139,24 +147,22 @@ fn translate_dynamic_protocol_message(lang: ResolvedLanguage, text: &str) -> Opt
     if lang == ResolvedLanguage::English {
         return None;
     }
-    if let Some(rest) = text.strip_prefix("Unknown MCHOSE battery reply (level ") {
-        if let Some((percent, tail)) = rest.split_once(", status ") {
-            if let Some(status) = tail.strip_suffix(')') {
-                return Some(lang.t_fmt("detail_mchose_unknown", &[("percent", percent.into()), ("status", status.into())]));
-            }
-        }
+    if let Some(rest) = text.strip_prefix("Unknown MCHOSE battery reply (level ")
+        && let Some((percent, tail)) = rest.split_once(", status ")
+        && let Some(status) = tail.strip_suffix(')')
+    {
+        return Some(lang.t_fmt("detail_mchose_unknown", &[("percent", percent.into()), ("status", status.into())]));
     }
-    if let Some(rest) = text.strip_prefix("Receiver did not confirm ZAOPIN Z2 Max (CID ") {
-        if let Some((cid, tail)) = rest.split_once(", MID ") {
-            if let Some(mid) = tail.strip_suffix(')') {
-                return Some(lang.t_fmt("detail_zaopin_model_mismatch", &[("cid", cid.into()), ("mid", mid.into())]));
-            }
-        }
+    if let Some(rest) = text.strip_prefix("Receiver did not confirm ZAOPIN Z2 Max (CID ")
+        && let Some((cid, tail)) = rest.split_once(", MID ")
+        && let Some(mid) = tail.strip_suffix(')')
+    {
+        return Some(lang.t_fmt("detail_zaopin_model_mismatch", &[("cid", cid.into()), ("mid", mid.into())]));
     }
-    if let Some(rest) = text.strip_prefix("Incomplete query write: ") {
-        if let Some((written, expected)) = rest.split_once('/') {
-            return Some(lang.t_fmt("detail_incomplete_write", &[("written", written.into()), ("expected", expected.into())]));
-        }
+    if let Some(rest) = text.strip_prefix("Incomplete query write: ")
+        && let Some((written, expected)) = rest.split_once('/')
+    {
+        return Some(lang.t_fmt("detail_incomplete_write", &[("written", written.into()), ("expected", expected.into())]));
     }
     if let Some((head, tail)) = text.split_once(": ") {
         let translated_head = head

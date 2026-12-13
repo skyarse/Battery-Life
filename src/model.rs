@@ -114,6 +114,10 @@ impl Device {
     }
 
     pub fn label(&self, lang: ResolvedLanguage) -> String {
+        self.label_at(lang, LOW_BATTERY_PERCENT)
+    }
+
+    pub fn label_at(&self, lang: ResolvedLanguage, low_threshold: u8) -> String {
         if self.state == State::Ready
             && self.charging == Some(true)
             && self.percent.is_none()
@@ -145,7 +149,7 @@ impl Device {
             Some(lang.t("state_charging_tag"))
         } else if self.state == State::Stale {
             Some(lang.t("state_stale_tag"))
-        } else if self.percent.is_some() && self.is_low_battery() {
+        } else if self.percent.is_some() && self.is_low_battery_at(low_threshold) {
             Some(lang.t("state_low_tag"))
         } else {
             None
@@ -210,5 +214,9 @@ mod tests {
         assert!(device.is_low_battery());
         assert_eq!(device.label(ResolvedLanguage::English), "Low");
         assert_eq!(device.label(ResolvedLanguage::Russian), "Низкий");
+
+        device.reading(Some(22), None, Some(false), false, "USB HID");
+        assert_eq!(device.label_at(ResolvedLanguage::English, 25), "low battery · 22%");
+        assert_eq!(device.label_at(ResolvedLanguage::English, 15), "22%");
     }
 }

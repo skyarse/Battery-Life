@@ -93,7 +93,7 @@ fn is_hidpp_offline(p: &[u8]) -> bool {
         && matches!(p[0], 0x10 | 0x11)
         && p[1] == 1
         && p[2] == 0x8f
-        && matches!(p[5], 0x08 | 0x09 | 0x0a)
+        && matches!(p[5], 0x08..=0x0a)
 }
 
 pub fn parse_hidpp(p: &[u8], feature: u8, software_id: u8) -> Option<Reading> {

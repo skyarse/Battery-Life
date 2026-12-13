@@ -3,7 +3,7 @@ use crate::{
     i18n::Language,
     model::State,
     theme::{ResolvedTheme, ThemePreference},
-    tray_icon::{Appearance, Orientation, Style, THRESHOLD_OPTIONS},
+    tray_icon::{Appearance, Orientation, POLL_INTERVAL_OPTIONS, Style, THRESHOLD_OPTIONS},
 };
 use slint::{ModelRc, SharedString, VecModel};
 use std::{cell::Cell, rc::Rc, sync::mpsc};
@@ -18,6 +18,7 @@ slint::slint! {
         source: string,
         muted: bool,
         can-forget: bool,
+        can-hide: bool,
         low: bool,
     }
     export struct PanelStrings {
@@ -30,12 +31,15 @@ slint::slint! {
         theme: string,
         language: string,
         alert-threshold: string,
+        poll-interval: string,
         notification-sound: string,
         autostart: string,
+        restore-hidden: string,
         test-notification: string,
         open-window: string,
         mute-device: string,
         unmute-device: string,
+        hide-device: string,
         forget-device: string,
     }
     export component TrayPanel inherits Window {
@@ -47,6 +51,7 @@ slint::slint! {
         in property <[string]> theme-options;
         in property <[string]> language-options;
         in property <[string]> threshold-options;
+        in property <[string]> poll-interval-options;
         in property <length> panel-x;
         in property <length> panel-y;
         in property <length> panel-width: 288px;
@@ -56,12 +61,14 @@ slint::slint! {
         in property <int> theme-index;
         in property <int> language-index;
         in property <int> threshold-index;
+        in property <int> poll-interval-index;
         in property <bool> notification-sound: true;
         in property <bool> autostart: false;
+        in property <int> hidden-count: 0;
         in property <bool> light-theme: false;
         in property <string> app-version;
         in-out property <bool> exit-menu: false;
-        out property <length> desired-height: root.exit-menu ? 58px : root.settings ? 556px : min(560px, 102px + max(1, root.rows.length) * 44px + (root.expanded-id != "" ? 116px : 0px));
+        out property <length> desired-height: root.exit-menu ? 58px : root.settings ? panel-body.preferred-height : min(560px, 102px + max(1, root.rows.length) * 44px + (root.expanded-id != "" ? 116px : 0px));
         in-out property <bool> settings: false;
         in-out property <string> expanded-id;
         public function apply-theme(light: bool) {
@@ -69,6 +76,7 @@ slint::slint! {
         }
         callback dismiss();
         callback quit();
+        callback refresh();
         callback open-details();
         callback test-notification();
         callback set-language(int);
@@ -76,9 +84,12 @@ slint::slint! {
         callback set-style(int);
         callback set-theme(int);
         callback set-threshold(int);
+        callback set-poll-interval(int);
         callback set-sound(bool);
         callback set-autostart(bool);
         callback toggle-mute(string);
+        callback hide-device(string);
+        callback restore-hidden();
         callback forget-device(string);
 
         property <color> surface-bg: root.light-theme ? #f4f6f9 : #202831;
@@ -119,28 +130,39 @@ slint::slint! {
                 }
                 quit-target := TouchArea { clicked => { root.quit(); root.dismiss(); } }
             }
-            if !root.exit-menu: VerticalLayout {
+            panel-body := VerticalLayout {
+                visible: !root.exit-menu;
                 padding: 14px;
-                spacing: 9px;
-                HorizontalLayout {
-                    spacing: 8px;
+                spacing: 8px;
+                if !root.exit-menu: HorizontalLayout {
+                    spacing: 6px;
                     Text {
                         text: root.settings ? root.tr.settings : "Battery Life";
+                        min-width: 0px;
+                        horizontal-stretch: 1;
                         color: root.text-primary;
                         font-size: 15px;
                         font-weight: 600;
+                        overflow: elide;
                         vertical-alignment: center;
+                    }
+                    if !root.settings: Button {
+                        text: "↻";
+                        max-width: 28px;
+                        horizontal-stretch: 0;
+                        clicked => { root.refresh(); }
                     }
                     Button {
                         horizontal-stretch: 0;
                         text: root.settings ? root.tr.back : root.tr.settings;
                         clicked => { root.settings = !root.settings; }
                     }
-                    Button { text: "×"; max-width: 28px; clicked => { root.dismiss(); } }
+                    Button { text: "×"; max-width: 28px; horizontal-stretch: 0; clicked => { root.dismiss(); } }
                 }
-                if !root.settings: ScrollView {
+                if !root.exit-menu && !root.settings: ScrollView {
                     vertical-stretch: 1;
                     VerticalLayout {
+                        padding-right: root.rows.length > 9 ? 12px : 0px;
                         spacing: 6px;
                         alignment: start;
                         if root.rows.length == 0: Text {
@@ -202,69 +224,100 @@ slint::slint! {
                                                 root.forget-device(row.id);
                                             }
                                         }
+                                        if row.can-hide: Button {
+                                            text: root.tr.hide-device;
+                                            clicked => {
+                                                root.expanded-id = "";
+                                                root.hide-device(row.id);
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-                if root.settings: ScrollView {
-                    vertical-stretch: 1;
+                if !root.exit-menu && root.settings: VerticalLayout {
+                    spacing: 6px;
+                    alignment: start;
                     VerticalLayout {
-                        padding-right: 4px;
-                        spacing: 7px;
-                        alignment: start;
+                        spacing: 3px;
                         Text { text: root.tr.icon-orientation; color: root.text-primary; }
                         ComboBox {
                             model: root.orientation-options;
                             current-index: root.orientation;
                             selected(value) => { root.set-orientation(self.current-index); }
                         }
+                    }
+                    VerticalLayout {
+                        spacing: 3px;
                         Text { text: root.tr.icon-style; color: root.text-primary; }
                         ComboBox {
                             model: root.style-options;
                             current-index: root.icon-style;
                             selected(value) => { root.set-style(self.current-index); }
                         }
+                    }
+                    VerticalLayout {
+                        spacing: 3px;
                         Text { text: root.tr.theme; color: root.text-primary; }
                         ComboBox {
                             model: root.theme-options;
                             current-index: root.theme-index;
                             selected(value) => { root.set-theme(self.current-index); }
                         }
+                    }
+                    VerticalLayout {
+                        spacing: 3px;
                         Text { text: root.tr.language; color: root.text-primary; }
                         ComboBox {
                             model: root.language-options;
                             current-index: root.language-index;
                             selected(value) => { root.set-language(self.current-index); }
                         }
+                    }
+                    VerticalLayout {
+                        spacing: 3px;
                         Text { text: root.tr.alert-threshold; color: root.text-primary; }
                         ComboBox {
                             model: root.threshold-options;
                             current-index: root.threshold-index;
                             selected(value) => { root.set-threshold(self.current-index); }
                         }
-                        CheckBox {
-                            text: root.tr.notification-sound;
-                            checked: root.notification-sound;
-                            toggled => { root.set-sound(self.checked); }
-                        }
-                        CheckBox {
-                            text: root.tr.autostart;
-                            checked: root.autostart;
-                            toggled => { root.set-autostart(self.checked); }
-                        }
-                        Button {
-                            text: root.tr.test-notification;
-                            clicked => { root.test-notification(); }
-                        }
-                        Button {
-                            text: root.tr.open-window;
-                            clicked => { root.open-details(); root.dismiss(); }
+                    }
+                    VerticalLayout {
+                        spacing: 3px;
+                        Text { text: root.tr.poll-interval; color: root.text-primary; }
+                        ComboBox {
+                            model: root.poll-interval-options;
+                            current-index: root.poll-interval-index;
+                            selected(value) => { root.set-poll-interval(self.current-index); }
                         }
                     }
+                    CheckBox {
+                        text: root.tr.notification-sound;
+                        checked: root.notification-sound;
+                        toggled => { root.set-sound(self.checked); }
+                    }
+                    CheckBox {
+                        text: root.tr.autostart;
+                        checked: root.autostart;
+                        toggled => { root.set-autostart(self.checked); }
+                    }
+                    if root.hidden-count > 0: Button {
+                        text: root.tr.restore-hidden;
+                        clicked => { root.restore-hidden(); }
+                    }
+                    Button {
+                        text: root.tr.test-notification;
+                        clicked => { root.test-notification(); }
+                    }
+                    Button {
+                        text: root.tr.open-window;
+                        clicked => { root.open-details(); root.dismiss(); }
+                    }
                 }
-                Text {
+                if !root.exit-menu: Text {
                     text: root.app-version;
                     color: root.text-muted;
                     font-size: 11px;
@@ -282,6 +335,8 @@ pub fn create(tx: mpsc::Sender<Event>, dismiss: Rc<Cell<bool>>) -> anyhow::Resul
 
     let sender = tx.clone();
     panel.on_quit(move || { let _ = sender.send(Event::Command(Command::Quit)); });
+    let sender = tx.clone();
+    panel.on_refresh(move || { let _ = sender.send(Event::Command(Command::Refresh)); });
     let sender = tx.clone();
     panel.on_open_details(move || { let _ = sender.send(Event::Command(Command::OpenWindow)); });
     let sender = tx.clone();
@@ -318,6 +373,12 @@ pub fn create(tx: mpsc::Sender<Event>, dismiss: Rc<Cell<bool>>) -> anyhow::Resul
         }
     });
     let sender = tx.clone();
+    panel.on_set_poll_interval(move |index| {
+        if let Some(&seconds) = usize::try_from(index).ok().and_then(|i| POLL_INTERVAL_OPTIONS.get(i)) {
+            let _ = sender.send(Event::Command(Command::SetPollInterval(seconds)));
+        }
+    });
+    let sender = tx.clone();
     panel.on_set_sound(move |enabled| {
         let _ = sender.send(Event::Command(Command::SetSound(enabled)));
     });
@@ -328,6 +389,14 @@ pub fn create(tx: mpsc::Sender<Event>, dismiss: Rc<Cell<bool>>) -> anyhow::Resul
     let sender = tx.clone();
     panel.on_toggle_mute(move |id| {
         let _ = sender.send(Event::Command(Command::ToggleMute(id.into())));
+    });
+    let sender = tx.clone();
+    panel.on_hide_device(move |id| {
+        let _ = sender.send(Event::Command(Command::HideDevice(id.into())));
+    });
+    let sender = tx.clone();
+    panel.on_restore_hidden(move || {
+        let _ = sender.send(Event::Command(Command::RestoreHiddenDevices));
     });
     panel.on_forget_device(move |id| {
         let _ = tx.send(Event::Command(Command::ForgetDevice(id.into())));
@@ -349,6 +418,8 @@ pub fn update(
     autostart: bool,
 ) {
     let lang = appearance.language.resolve();
+    let low_threshold = appearance.visual_low_threshold();
+    let hidden_count = appearance.hidden_devices.len();
     let light = theme == ResolvedTheme::Light;
     panel.set_light_theme(light);
     panel.invoke_apply_theme(light);
@@ -363,12 +434,15 @@ pub fn update(
         theme: lang.t("theme").into(),
         language: lang.t("language").into(),
         alert_threshold: lang.t("notification_threshold").into(),
+        poll_interval: lang.t("poll_interval").into(),
         notification_sound: lang.t("notification_sound").into(),
         autostart: lang.t("autostart").into(),
+        restore_hidden: lang.t_fmt("restore_hidden", &[("count", hidden_count.to_string())]).into(),
         test_notification: lang.t("test_notification").into(),
         open_window: lang.t("open_window").into(),
         mute_device: lang.t("mute_device").into(),
         unmute_device: lang.t("unmute_device").into(),
+        hide_device: lang.t("hide_device").into(),
         forget_device: lang.t("forget_device").into(),
     });
     panel.set_orientation_options(string_model([
@@ -398,8 +472,11 @@ pub fn update(
             format!("{value}%")
         }
     })));
+    panel.set_poll_interval_options(string_model(
+        POLL_INTERVAL_OPTIONS.iter().map(|&secs| lang.format_interval(secs)),
+    ));
     let rows = snapshot
-        .visible_devices()
+        .visible_devices(appearance)
         .map(|device| {
             let source = match device.reading_time() {
                 Some(time) => format!("{} · {time}", device.source),
@@ -407,16 +484,21 @@ pub fn update(
             };
             PanelRow {
                 id: device.id.clone().into(),
-                name: lang.device_name(&device.name).into(),
-                value: device.label(lang).into(),
+                name: appearance.display_name(device, lang).into(),
+                value: device.label_at(lang, low_threshold).into(),
                 detail: lang.message(&device.detail).into(),
                 source: source.into(),
                 muted: appearance.muted_devices.contains(&device.id),
                 can_forget: device.state == State::Offline,
-                low: device.is_low_battery(),
+                can_hide: device.state != State::Offline,
+                low: device.is_low_battery_at(low_threshold),
             }
         })
         .collect::<Vec<_>>();
+    let expanded = panel.get_expanded_id();
+    if !expanded.is_empty() && !rows.iter().any(|row| row.id == expanded) {
+        panel.set_expanded_id("".into());
+    }
     panel.set_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
     panel.set_orientation(
         Orientation::OPTIONS
@@ -448,8 +530,15 @@ pub fn update(
             .position(|v| *v == appearance.notification_threshold)
             .unwrap_or(4) as i32,
     );
+    panel.set_poll_interval_index(
+        POLL_INTERVAL_OPTIONS
+            .iter()
+            .position(|v| *v == appearance.poll_interval_secs)
+            .unwrap_or(1) as i32,
+    );
     panel.set_notification_sound(appearance.notification_sound);
     panel.set_autostart(autostart);
+    panel.set_hidden_count(hidden_count as i32);
 }
 
 #[cfg(test)]
@@ -522,12 +611,20 @@ mod tests {
         assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetLanguage(Language::English)))));
         panel.invoke_set_threshold(3);
         assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetThreshold(20)))));
+        panel.invoke_set_poll_interval(2);
+        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetPollInterval(60)))));
         panel.invoke_set_sound(false);
         assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetSound(false)))));
         panel.invoke_set_autostart(true);
         assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetAutostart(true)))));
+        panel.invoke_refresh();
+        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::Refresh))));
         panel.invoke_toggle_mute("probe".into());
         assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::ToggleMute(ref id))) if id == "probe"));
+        panel.invoke_hide_device("probe".into());
+        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::HideDevice(ref id))) if id == "probe"));
+        panel.invoke_restore_hidden();
+        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::RestoreHiddenDevices))));
         panel.invoke_forget_device("probe".into());
         assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::ForgetDevice(ref id))) if id == "probe"));
 
@@ -536,6 +633,25 @@ mod tests {
         assert!(panel.get_light_theme());
         assert_eq!(panel.get_tr().settings, "Settings");
         assert_eq!(panel.get_app_version(), "vtest");
+
+        // Hiding the expanded device removes it from rows and clears expanded_id.
+        panel.set_expanded_id("probe".into());
+        let mut hidden = english.clone();
+        hidden.hidden_devices.insert("probe".into());
+        update(&panel, &snapshot, &hidden, ResolvedTheme::Light, true);
+        assert_eq!(panel.get_expanded_id(), "");
+        assert_eq!(panel.get_hidden_count(), 1);
+        render();
+        let settings_height_with_hidden = panel.get_desired_height();
+        update(&panel, &snapshot, &english, ResolvedTheme::Light, true);
+        assert_eq!(panel.get_hidden_count(), 0);
+        render();
+        let settings_height_base = panel.get_desired_height();
+        assert!(
+            settings_height_with_hidden > settings_height_base,
+            "with_hidden={settings_height_with_hidden}, base={settings_height_base}"
+        );
+        assert!(settings_height_base > 500.0, "base={settings_height_base}");
         render();
         click(500.0, 100.0);
         assert!(dismiss.take());
@@ -583,9 +699,9 @@ mod tests {
                             renderer.render(&mut full, w);
                             let mut streamed = vec![0; w * h * 4];
                             crate::panel::render_argb(renderer, &mut streamed, w);
-                            for (index, (pixel, actual)) in full.iter().zip(streamed.chunks_exact(4)).enumerate() {
+                            for (index, (pixel, actual)) in full.iter().zip(streamed.as_chunks::<4>().0).enumerate() {
                                 assert_eq!(
-                                    [pixel.blue, pixel.green, pixel.red, pixel.alpha].as_slice(),
+                                    &[pixel.blue, pixel.green, pixel.red, pixel.alpha],
                                     actual,
                                     "page={page}, scale={scale}, theme={theme:?}, pixel={index}"
                                 );

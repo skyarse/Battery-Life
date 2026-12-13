@@ -34,9 +34,9 @@ AppImages from v0.1.13 onward include `.zsync` GitHub Releases update metadata f
 
 ## Features
 
-- **System tray popup & details window:** Left-click the tray icon to view devices and expand individual rows for reading source, timestamp, per-device alert mute, or removal of disconnected devices. Right-click opens a compact Quit menu.
-- **Multi-level tray icon:** Reflects the lowest charge among active non-charging devices (full, high, medium, low) with configurable orientation and monochrome/color styles.
-- **Automatic polling & history:** Checks devices in the background every 30 seconds and remembers the last known reading when a device disconnects or does not respond.
+- **System tray popup & details window:** Left-click the tray icon to view devices, refresh readings, and expand rows for reading source, timestamp, per-device alert mute, hiding active devices, or removing disconnected ones. Open the details window to rename devices, mute/hide/remove them, or view charge bars. Right-click opens a compact Quit menu.
+- **Multi-level tray icon:** Reflects the lowest charge among visible active non-charging devices (full, high, medium, low) aligned with the configured alert threshold, with configurable orientation and monochrome/color styles.
+- **Automatic polling, D-Bus events & history:** Polls on a configurable interval (`15 s`–`5 min`, default `30 s`), reacts to UPower/BlueZ changes and resume from sleep, and remembers the last known reading when a device disconnects or does not respond.
 - **Configurable low-battery alerts:** Choose the alert threshold (`Off`, `10%`–`40%`, default `25%`), toggle the bundled Warm notification sound, mute individual devices, or trigger a test notification from **Settings**. Automatic reminders are spaced at least one hour apart per device.
 - **Themes, localization & autostart:** Supports `System`, `Light`, and `Dark` themes, `System` / `English` / `Русский` language selection (auto-detected with English fallback, applied without restart), and a **Start on login** toggle.
 
