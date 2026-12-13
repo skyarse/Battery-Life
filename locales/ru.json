@@ -86,5 +86,11 @@
   "detail_incomplete_write": "Неполная отправка запроса: {written}/{expected}",
   "detail_protocol_unimplemented": "Протокол не реализован",
   "warn_system_dbus": "Системный D-Bus недоступен",
-  "warn_save_history": "Не удалось сохранить историю заряда"
+  "warn_save_history": "Не удалось сохранить историю заряда",
+  "warn_save_samples": "Не удалось сохранить историю разряда",
+  "eta_minutes": "~{value} мин",
+  "eta_hours": "~{value} ч",
+  "eta_days": "~{value} дн",
+  "eta_remaining": "Осталось примерно: {eta}",
+  "last_charged": "Последняя зарядка: {time}"
 }

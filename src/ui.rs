@@ -1,5 +1,6 @@
 use crate::{
     Command, Event, Snapshot,
+    analytics::{self, DeviceAnalytics},
     model::State,
     theme::ResolvedTheme,
     tray_icon::Appearance,
@@ -7,6 +8,7 @@ use crate::{
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     rc::Rc,
     sync::{Arc, Mutex, mpsc},
 };
@@ -14,6 +16,7 @@ use std::{
 pub struct WindowState {
     pub snapshot: Snapshot,
     pub appearance: Appearance,
+    pub analytics: BTreeMap<String, DeviceAnalytics>,
     pub theme: ResolvedTheme,
 }
 
@@ -25,10 +28,12 @@ slint::slint! {
         name: string,
         has-custom-name: bool,
         value: string,
+        eta-summary: string,
         detail: string,
         source: string,
         percent: float,
         has-percent: bool,
+        chart-bars: [float],
         stale: bool,
         low: bool,
         muted: bool,
@@ -64,6 +69,7 @@ slint::slint! {
         in property <bool> light-theme: false;
         in property <bool> show-usb-help: false;
         in property <int> hidden-count: 0;
+        in property <float> low-threshold: 25;
         in property <string> app-version;
         in property <string> status;
         in-out property <string> editing-id;
@@ -83,6 +89,7 @@ slint::slint! {
         property <color> text-secondary: root.light-theme ? #4a5968 : #b4c1cf;
         property <color> text-muted: root.light-theme ? #637384 : #8496a9;
         property <color> bar-track: root.light-theme ? #d8e0e9 : #384657;
+        property <color> chart-bg: root.light-theme ? #eef2f6 : #1b2530;
         property <color> accent-ok: root.light-theme ? #1f7a5a : #83d6bb;
         property <color> accent-bar: root.light-theme ? #2c9670 : #65c4a2;
         property <color> accent-low: root.light-theme ? #b35a12 : #f4bd5a;
@@ -148,6 +155,33 @@ slint::slint! {
                                     background: row.low ? root.accent-low : row.stale ? root.accent-stale : root.accent-bar;
                                     border-radius: 2px;
                                 }
+                            }
+                            if row.chart-bars.length >= 2: Rectangle {
+                                height: 30px;
+                                background: root.chart-bg;
+                                border-radius: 4px;
+                                HorizontalLayout {
+                                    padding: 4px;
+                                    spacing: 2px;
+                                    for level in row.chart-bars: Rectangle {
+                                        horizontal-stretch: 1;
+                                        background: transparent;
+                                        Rectangle {
+                                            x: 0px;
+                                            y: parent.height - self.height;
+                                            width: parent.width;
+                                            height: max(2px, parent.height * level / 100);
+                                            border-radius: 1.5px;
+                                            background: level <= root.low-threshold ? root.accent-low : root.accent-bar;
+                                        }
+                                    }
+                                }
+                            }
+                            if row.eta-summary != "": Text {
+                                text: row.eta-summary;
+                                color: root.text-secondary;
+                                font-size: 12px;
+                                wrap: word-wrap;
                             }
                             Text { text: row.detail; color: root.text-secondary; font-size: 12px; wrap: word-wrap; }
                             Text { text: row.source; color: root.text-muted; font-size: 11px; }
@@ -291,6 +325,7 @@ fn update(window: &DetailsWindow, shared: &Arc<Mutex<WindowState>>) {
     let light = state.theme == ResolvedTheme::Light;
     window.set_light_theme(light);
     window.invoke_apply_theme(light);
+    window.set_low_threshold(f32::from(low_threshold));
     window.set_app_version(format!("v{}", state.snapshot.version).into());
     window.set_tr(WindowStrings {
         subtitle: lang.t("app_subtitle").into(),
@@ -315,11 +350,23 @@ fn update(window: &DetailsWindow, shared: &Arc<Mutex<WindowState>>) {
         .visible_devices(&state.appearance)
         .map(|d| {
             has_access_issue |= matches!(d.state, State::PermissionDenied | State::Unavailable);
+            let info = state.analytics.get(&d.id);
+            let mut meta_parts = Vec::new();
+            if let Some(secs) = info.and_then(|i| i.eta_secs) {
+                meta_parts.push(lang.t_fmt("eta_remaining", &[("eta", analytics::format_eta(secs, lang))]));
+            }
+            if let Some(time) = info.and_then(|i| i.last_charged_at).and_then(analytics::format_charged_time) {
+                meta_parts.push(lang.t_fmt("last_charged", &[("time", time)]));
+            }
+            let bars: Vec<f32> = info
+                .map(|i| i.bars.iter().map(|&v| f32::from(v)).collect())
+                .unwrap_or_default();
             DeviceRow {
                 id: d.id.clone().into(),
                 name: state.appearance.display_name(d, lang).into(),
                 has_custom_name: state.appearance.custom_names.contains_key(&d.id),
                 value: d.label_at(lang, low_threshold).into(),
+                eta_summary: meta_parts.join(" · ").into(),
                 detail: lang.message(&d.detail).into(),
                 source: if let Some(reading_time) = d.reading_time() {
                     format!("{} · {reading_time}", d.source)
@@ -329,6 +376,7 @@ fn update(window: &DetailsWindow, shared: &Arc<Mutex<WindowState>>) {
                 .into(),
                 percent: d.percent.unwrap_or_default() as f32,
                 has_percent: d.percent.is_some(),
+                chart_bars: ModelRc::from(Rc::new(VecModel::from(bars))),
                 stale: matches!(d.state, State::Stale | State::Offline),
                 low: d.is_low_battery_at(low_threshold),
                 muted: state.appearance.muted_devices.contains(&d.id),

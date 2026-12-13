@@ -133,7 +133,7 @@ impl ResolvedLanguage {
         if let Some(base) = text.strip_suffix(suffix_en).filter(|_| !suffix_en.is_empty()) {
             return format!("{}{}", self.message(base), self.t("detail_last_known_suffix"));
         }
-        for (warn_key, sep) in [("warn_system_dbus", ": "), ("warn_save_history", ": ")] {
+        for (warn_key, sep) in [("warn_system_dbus", ": "), ("warn_save_history", ": "), ("warn_save_samples", ": ")] {
             let prefix = format!("{}{sep}", en.get(warn_key).map(String::as_str).unwrap_or(""));
             if let Some(rest) = text.strip_prefix(&prefix) {
                 return format!("{}{sep}{rest}", self.t(warn_key));
