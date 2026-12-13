@@ -4,32 +4,206 @@ on:
   push:
     branches: [main, dev]
   pull_request:
+  schedule:
+    # Weekly stable patch release cutoff: Friday 19:00 Moscow time (16:00 UTC).
+    - cron: '0 16 * * 5'
   workflow_dispatch:
+    inputs:
+      release:
+        description: Publish a stable release from main if build-affecting changes exist
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'schedule' && 'weekly' || 'ci' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'schedule' }}
 
 jobs:
-  appimage:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
+  prepare:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
     outputs:
-      tag: ${{ steps.package.outputs.tag }}
+      target_sha: ${{ steps.plan.outputs.target_sha }}
+      should_release: ${{ steps.plan.outputs.should_release }}
+      release_mode: ${{ steps.plan.outputs.release_mode }}
+      skip_build: ${{ steps.plan.outputs.skip_build }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - name: Check out history and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Determine release plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          DISPATCH_RELEASE: ${{ inputs.release || false }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          import datetime as dt
+          import json
+          import os
+          import re
+          import subprocess
+          import tomllib
+
+          event = os.environ["EVENT_NAME"]
+          ref = os.environ["REF"]
+          github_sha = os.environ["GITHUB_SHA"]
+          actor = os.environ["GITHUB_ACTOR"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          dispatch_release = os.environ["DISPATCH_RELEASE"].lower() == "true"
+
+          def git(*args: str) -> str:
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          def resolve_cutoff_sha() -> str:
+              now = dt.datetime.now(dt.timezone.utc)
+              # Pin exact main tip at Friday 16:00 UTC cutoff even if cron starts late.
+              days_since_friday = (now.weekday() - 4) % 7
+              cutoff = (now - dt.timedelta(days=days_since_friday)).replace(
+                  hour=16, minute=0, second=0, microsecond=0
+              )
+              if cutoff > now:
+                  cutoff -= dt.timedelta(days=7)
+              cutoff_iso = cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
+              try:
+                  out = subprocess.check_output(
+                      [
+                          "gh",
+                          "api",
+                          f"repos/{repo}/commits?sha=main&until={cutoff_iso}&per_page=1",
+                          "--jq",
+                          ".[0].sha // empty",
+                      ],
+                      text=True,
+                  ).strip()
+                  if re.fullmatch(r"[0-9a-f]{40}", out):
+                      return out
+              except subprocess.CalledProcessError:
+                  pass
+              return github_sha
+
+          target_sha = resolve_cutoff_sha() if event == "schedule" else github_sha
+          assert re.fullmatch(r"[0-9a-f]{40}", target_sha), f"Invalid target SHA: {target_sha}"
+
+          tags = [
+              t for t in git("tag", "-l", "v[0-9]*.[0-9]*.[0-9]*").splitlines()
+              if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", t)
+          ]
+          def parse_ver(tag: str) -> tuple[int, int, int]:
+              parts = tag.lstrip("v").split(".")
+              return (int(parts[0]), int(parts[1]), int(parts[2]))
+
+          latest_tag = max(tags, key=parse_ver) if tags else ""
+          latest_tag_sha = git("rev-list", "-n", "1", latest_tag) if latest_tag else ""
+          latest_ver = parse_ver(latest_tag) if latest_tag else None
+
+          cargo_toml = git("show", f"{target_sha}:Cargo.toml")
+          cargo_ver_str = tomllib.loads(cargo_toml)["package"]["version"]
+          cargo_ver = parse_ver(cargo_ver_str)
+
+          def is_non_build_path(path: str) -> bool:
+              if path in ("README.md", "CONTRIBUTING.md", "LICENSE", ".trivyignore.yaml"):
+                  return True
+              if path.startswith("docs/"):
+                  return True
+              if path.startswith(".github/") and path != ".github/workflows/appimage.yml":
+                  return True
+              return False
+
+          if not latest_tag:
+              has_build_changes = True
+          elif target_sha == latest_tag_sha:
+              has_build_changes = False
+          else:
+              changed_files = [
+                  p for p in git("diff", "--name-only", f"{latest_tag}..{target_sha}").splitlines()
+                  if p
+              ]
+              has_build_changes = any(not is_non_build_path(p) for p in changed_files)
+
+          parents = git("rev-list", "--parents", "-n", "1", target_sha).split()
+          head_meta = git("log", "-1", "--format=%an%n%ae%n%s", target_sha).lower()
+          is_dependabot_commit = (
+              actor == "dependabot[bot]"
+              or "dependabot[bot]" in head_meta
+              or (len(parents) == 2 and "dependabot" in head_meta)
+          )
+
+          should_release = False
+          release_mode = "none"
+          if event == "schedule":
+              should_release = has_build_changes
+              release_mode = "weekly" if should_release else "none"
+          elif event == "workflow_dispatch" and dispatch_release and ref == "refs/heads/main":
+              should_release = has_build_changes
+              release_mode = "manual" if should_release else "none"
+          elif event == "push" and ref == "refs/heads/main":
+              if not is_dependabot_commit and has_build_changes:
+                  should_release = True
+                  release_mode = "manual"
+
+          if should_release:
+              if latest_ver is not None and target_sha == latest_tag_sha:
+                  release_ver = latest_ver
+              elif latest_ver is not None:
+                  next_patch = (latest_ver[0], latest_ver[1], latest_ver[2] + 1)
+                  release_ver = max(cargo_ver, next_patch)
+              else:
+                  release_ver = cargo_ver
+          else:
+              release_ver = cargo_ver
+
+          version = ".".join(map(str, release_ver))
+          tag = f"v{version}"
+          skip_build = (event == "schedule" and not should_release)
+
+          print(
+              f"event={event} ref={ref} target_sha={target_sha} latest_tag={latest_tag} "
+              f"has_build_changes={has_build_changes} is_dependabot={is_dependabot_commit} "
+              f"should_release={should_release} release_mode={release_mode} tag={tag} skip_build={skip_build}"
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"target_sha={target_sha}\n")
+              fh.write(f"should_release={'true' if should_release else 'false'}\n")
+              fh.write(f"release_mode={release_mode}\n")
+              fh.write(f"skip_build={'true' if skip_build else 'false'}\n")
+              fh.write(f"version={version}\n")
+              fh.write(f"tag={tag}\n")
+          PYTHON
+
+  appimage:
+    if: needs.prepare.outputs.skip_build != 'true'
+    needs: [prepare]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
     steps:
       - name: Check out source
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
           persist-credentials: false
+
       - name: Install build tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends desktop-file-utils libfontconfig1-dev squashfs-tools zsync
           rustup toolchain install 1.99.1 --profile minimal --component clippy
           rustup default 1.99.1
+
       - name: Cache Cargo dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -38,33 +212,33 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-1.99.1-${{ hashFiles('Cargo.lock') }}
+          key: cargo-${{ runner.os }}-26.04-${{ runner.arch }}-1.99.1-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-${{ runner.os }}-${{ runner.arch }}-1.99.1-
-      - name: Prepare release version
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+            cargo-${{ runner.os }}-26.04-${{ runner.arch }}-1.99.1-
+
+      - name: Inject release version
+        if: needs.prepare.outputs.should_release == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          TARGET_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          battery_previous_tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName')
-          battery_previous_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$battery_previous_tag" --jq '.sha')
-          export BATTERY_PREVIOUS_TAG="$battery_previous_tag" BATTERY_PREVIOUS_COMMIT="$battery_previous_commit"
           python3 - <<'PYTHON'
-          import os, re, shutil, tomllib
+          import os, re, tomllib
           from pathlib import Path
 
-          previous_tag = os.environ["BATTERY_PREVIOUS_TAG"]
-          assert re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", previous_tag), "Expected a stable release tag"
-          assert re.fullmatch(r"[0-9a-f]{40}", os.environ["BATTERY_PREVIOUS_COMMIT"]), "Expected a release commit"
-          previous = tuple(map(int, previous_tag[1:].split(".")))
+          version = os.environ["TARGET_VERSION"]
+          assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
           cargo_path, lock_path = Path("Cargo.toml"), Path("Cargo.lock")
           cargo, lock = cargo_path.read_text(), lock_path.read_text()
-          current = tuple(map(int, tomllib.loads(cargo)["package"]["version"].split(".")))
-          candidate = max(current, (previous[0], previous[1], previous[2] + 1))
-          version = ".".join(map(str, previous if os.environ["BATTERY_PREVIOUS_COMMIT"] == os.environ["GITHUB_SHA"] else candidate))
-          updated_cargo, cargo_count = re.subn(r'(?m)^version = "[^"\n]+"$', f'version = "{version}"', cargo, count=1)
-          updated_lock, lock_count = re.subn(r'(\[\[package\]\]\nname = "battery-life"\nversion = ")[^"]+("\n)', lambda match: match[1] + version + match[2], lock, count=1)
+          updated_cargo, cargo_count = re.subn(
+              r'(?m)^version = "[^"\n]+"$', f'version = "{version}"', cargo, count=1
+          )
+          updated_lock, lock_count = re.subn(
+              r'(\[\[package\]\]\nname = "battery-life"\nversion = ")[^"]+("\n)',
+              lambda match: match[1] + version + match[2],
+              lock,
+              count=1,
+          )
           assert cargo_count == lock_count == 1, "Expected exactly one application version"
           assert tomllib.loads(updated_cargo)["package"]["version"] == version
           old_dependencies = [item for item in tomllib.loads(lock)["package"] if item["name"] != "battery-life"]
@@ -72,17 +246,17 @@ jobs:
           assert old_dependencies == new_dependencies, "Dependency versions must remain unchanged"
           cargo_path.write_text(updated_cargo)
           lock_path.write_text(updated_lock)
-          shutil.copyfile("docs/releases/next.md", f"docs/releases/v{version}.md")
           print(f"Prepared Battery Life v{version}")
           PYTHON
+
       - name: Test and build
         run: |
           cargo clippy --all-targets --locked -- -D warnings
           cargo test --release --locked
           cargo build --release --locked
           desktop-file-validate packaging/battery-life.desktop
+
       - name: Package AppImage
-        id: package
         env:
           ARCH: x86_64
           APPIMAGE_EXTRACT_AND_RUN: '1'
@@ -102,13 +276,10 @@ jobs:
           chmod +x "$RUNNER_TEMP/appimagetool"
           mkdir -p dist
           version=$(target/release/battery-life --version)
-          if [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ "${GITHUB_REF:-}" = "refs/heads/main" ]; then
-            test -s "docs/releases/v$version.md"
-          else
-            test -s "docs/releases/next.md"
+          if [ -s docs/releases/next.md ]; then
+            mkdir -p dist/release-notes
+            cp docs/releases/next.md dist/release-notes/next.md
           fi
-          mkdir -p dist/release-notes
-          cp docs/releases/v*.md dist/release-notes/
           appimage=dist/Battery-Life-x86_64.AppImage
           update_info="gh-releases-zsync|${GITHUB_REPOSITORY%/*}|${GITHUB_REPOSITORY#*/}|latest|${appimage##*/}.zsync"
           file_url="https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/${appimage##*/}"
@@ -124,10 +295,10 @@ jobs:
           appimage_sha1=$(sha1sum "$appimage" | cut -d ' ' -f 1)
           grep -aFxq "URL: $file_url" "$appimage.zsync"
           grep -aFxq "SHA-1: $appimage_sha1" "$appimage.zsync"
-          printf 'tag=v%s\n' "$version" >> "$GITHUB_OUTPUT"
           dist/Battery-Life-x86_64.AppImage --print-udev-rules | diff - packaging/70-battery-life.rules
           dist/Battery-Life-x86_64.AppImage --once | python3 -c 'import json, sys; rows = json.load(sys.stdin)["devices"]; assert {"zaopin", "logitech", "8bitdo", "ciy", "mchose"} <= {row["id"] for row in rows}'
           (cd dist && sha256sum Battery-Life-x86_64.AppImage > Battery-Life-x86_64.AppImage.sha256)
+
       - name: Upload AppImage, update metadata and checksum
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -135,10 +306,22 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  security:
+    if: needs.prepare.outputs.skip_build != 'true'
+    needs: [prepare, appimage]
+    permissions:
+      contents: read
+      security-events: write
+    uses: skyarse/ci-workflows/.github/workflows/trivy.yml@9dac9ef4706b97963e5b0af1f59bdcafb7a73916 # v1.0.0
+    with:
+      title: Trivy pre-release scan (${{ github.ref_name }})
+      appimage-artifact: Battery-Life-x86_64
+      sarif-category: battery-life
+
   release:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: appimage
-    runs-on: ubuntu-24.04
+    if: needs.prepare.outputs.should_release == 'true'
+    needs: [prepare, appimage, security]
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: write
@@ -146,36 +329,24 @@ jobs:
       group: release-main
       cancel-in-progress: false
     steps:
-      - name: Download tested AppImage
+      - name: Download scanned AppImage
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: Battery-Life-x86_64
           path: dist
-      - name: Publish new version
+
+      - name: Publish stable release
         shell: bash
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.appimage.outputs.tag }}
+          TARGET_SHA: ${{ needs.prepare.outputs.target_sha }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_MODE: ${{ needs.prepare.outputs.release_mode }}
         run: |
+          set -euo pipefail
           sha256sum --check Battery-Life-x86_64.AppImage.sha256
-
-          for notes in release-notes/v*.md; do
-            tag=${notes##*/}
-            tag=${tag%.md}
-            if release=$(gh release view "$tag" --json body,isDraft 2>/dev/null); then
-              if [[ "$(jq -r '.isDraft' <<< "$release")" == 'true' ]]; then
-                continue
-              fi
-              if [[ "$(jq -r '.body' <<< "$release")" != "$(cat "$notes")" ]]; then
-                gh release edit "$tag" --notes-file "$notes"
-              fi
-            elif [[ "$tag" != "$RELEASE_TAG" ]]; then
-              echo "Could not read release $tag." >&2
-              exit 1
-            fi
-          done
 
           if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null); then
             if [[ "$draft" == 'false' ]]; then
@@ -188,17 +359,23 @@ jobs:
 
           tag_exists=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$RELEASE_TAG" |
             jq -r --arg ref "refs/tags/$RELEASE_TAG" 'any(.[]; .ref == $ref)')
-          tag_options=(--target "$GITHUB_SHA")
+          tag_options=(--target "$TARGET_SHA")
           if [[ "$tag_exists" == 'true' ]]; then
             tagged_commit=$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq '.sha')
-            if [[ "$tagged_commit" != "$GITHUB_SHA" ]]; then
+            if [[ "$tagged_commit" != "$TARGET_SHA" ]]; then
               echo "Tag $RELEASE_TAG points to a different commit." >&2
               exit 1
             fi
             tag_options=(--verify-tag)
           fi
 
+          notes_options=(--generate-notes)
+          if [[ "$RELEASE_MODE" == 'manual' && -s release-notes/next.md ]]; then
+            notes_options=(--notes-file release-notes/next.md)
+          fi
+
           gh release create "$RELEASE_TAG" "${tag_options[@]}" \
-            --title "Battery Life $RELEASE_TAG" --notes-file "release-notes/$RELEASE_TAG.md" \
+            --latest \
+            --title "Battery Life $RELEASE_TAG" "${notes_options[@]}" \
             Battery-Life-x86_64.AppImage Battery-Life-x86_64.AppImage.sha256 \
             Battery-Life-x86_64.AppImage.zsync
