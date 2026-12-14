@@ -23,6 +23,8 @@ struct SavedReading {
     approximate: bool,
     source: String,
     updated_at: u64,
+    #[serde(skip)]
+    persisted_at: u64,
 }
 
 const HISTORY_TIMESTAMP_PERSIST_INTERVAL_SECS: u64 = 15 * 60;
@@ -32,13 +34,15 @@ impl SavedReading {
         if device.percent.is_none() && device.level.is_none() {
             return None;
         }
+        let updated_at = device.updated_at?;
         Some(Self {
             name: device.id.starts_with("auto-").then(|| device.name.clone()),
             percent: device.percent,
             level: device.level.clone(),
             approximate: device.approximate,
             source: device.source.clone(),
-            updated_at: device.updated_at?,
+            updated_at,
+            persisted_at: updated_at,
         })
     }
 
@@ -164,7 +168,13 @@ impl SampleHistory {
 impl DeviceHistory {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         match fs::File::open(path) {
-            Ok(file) => Ok(serde_json::from_reader(file)?),
+            Ok(file) => {
+                let mut loaded: Self = serde_json::from_reader(file)?;
+                for reading in loaded.0.values_mut().flatten() {
+                    reading.persisted_at = reading.updated_at;
+                }
+                Ok(loaded)
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error.into()),
         }
@@ -205,18 +215,25 @@ impl DeviceHistory {
             };
             match device.state {
                 State::Ready => {
-                    if let Some(reading) = SavedReading::from_device(device) {
-                        let persist = match saved.as_ref() {
-                            None => true,
-                            Some(prev) => {
-                                !prev.same_value(&reading)
-                                    || reading.updated_at.saturating_sub(prev.updated_at)
-                                        >= HISTORY_TIMESTAMP_PERSIST_INTERVAL_SECS
+                    if let Some(mut reading) = SavedReading::from_device(device) {
+                        match saved.as_mut() {
+                            None => {
+                                *saved = Some(reading);
+                                changed = true;
                             }
-                        };
-                        if persist {
-                            *saved = Some(reading);
-                            changed = true;
+                            Some(prev) => {
+                                let persist = !prev.same_value(&reading)
+                                    || reading.updated_at.saturating_sub(prev.persisted_at)
+                                        >= HISTORY_TIMESTAMP_PERSIST_INTERVAL_SECS;
+                                if persist {
+                                    reading.persisted_at = reading.updated_at;
+                                    *prev = reading;
+                                    changed = true;
+                                } else {
+                                    // Keep the in-memory timestamp fresh (for sleep-grace checks) without rewriting disk.
+                                    prev.updated_at = reading.updated_at;
+                                }
+                            }
                         }
                     }
                 }

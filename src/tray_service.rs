@@ -197,6 +197,7 @@ mod tests {
             tx,
             appearance: Appearance::default(),
             icon_theme_path: String::new(),
+            tray_level: None,
             has_panel: true,
         })));
         assert_eq!(item.menu().as_str(), "/NO_DBUSMENU");
@@ -261,6 +262,7 @@ mod tests {
                 tx,
                 appearance: Appearance::default(),
                 icon_theme_path: String::new(),
+                tray_level: None,
                 has_panel: true,
             },
             zbus::blocking::connection::Builder::address(address.as_str())?,
@@ -297,6 +299,7 @@ mod tests {
                 tx,
                 appearance: Appearance::default(),
                 icon_theme_path: String::new(),
+                tray_level: None,
                 has_panel: true,
             },
             zbus::blocking::connection::Builder::address(address.as_str())?,

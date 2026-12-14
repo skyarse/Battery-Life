@@ -101,6 +101,7 @@ pub struct BatteryTray {
     tx: mpsc::Sender<Event>,
     appearance: Appearance,
     icon_theme_path: String,
+    tray_level: Option<TrayLevel>,
     has_panel: bool,
 }
 
@@ -118,11 +119,26 @@ impl BatteryTray {
         self.icon_theme_path.clone()
     }
 
-    pub fn icon_name(&self) -> String {
-        let level = TrayLevel::from_devices_with_threshold(
+    pub fn refresh_tray_level(&mut self, reset_hysteresis: bool) {
+        let previous = (!reset_hysteresis).then_some(self.tray_level).flatten();
+        let level = TrayLevel::from_devices_smoothed(
             self.snapshot.visible_devices(&self.appearance),
             self.appearance.visual_low_threshold(),
+            previous,
+            self.snapshot.checked_at,
         );
+        self.tray_level = Some(level);
+    }
+
+    pub fn icon_name(&self) -> String {
+        let level = self.tray_level.unwrap_or_else(|| {
+            TrayLevel::from_devices_smoothed(
+                self.snapshot.visible_devices(&self.appearance),
+                self.appearance.visual_low_threshold(),
+                None,
+                self.snapshot.checked_at,
+            )
+        });
         if self.icon_theme_path.is_empty() {
             return level.fallback_system_icon().into();
         }
@@ -246,6 +262,7 @@ fn run() -> Result<()> {
             tx: tx.clone(),
             appearance,
             icon_theme_path: tray_icon::theme_path(),
+            tray_level: None,
             has_panel: true,
         },
         Builder::session()?.method_timeout(Duration::from_secs(3)),
@@ -413,7 +430,13 @@ fn monitor(
                     resolved_panel_theme,
                     autostart_enabled,
                 ));
-                if handle.update(|tray| tray.snapshot = snapshot.clone()).is_none() {
+                if handle
+                    .update(|tray| {
+                        tray.snapshot = snapshot.clone();
+                        tray.refresh_tray_level(false);
+                    })
+                    .is_none()
+                {
                     return;
                 }
                 next_scan = Instant::now() + appearance.poll_interval();
@@ -534,6 +557,7 @@ fn monitor(
                     let _ = handle.update(|tray| {
                         tray.snapshot = snapshot.clone();
                         tray.appearance = appearance.clone();
+                        tray.refresh_tray_level(true);
                     });
                     panel.send(panel::Message::Update(
                         snapshot.clone(),
@@ -598,7 +622,10 @@ fn monitor(
                     if recheck_alerts {
                         alerts.update(&snapshot.devices, &session, &appearance);
                     }
-                    let _ = handle.update(|tray| tray.appearance = appearance.clone());
+                    let _ = handle.update(|tray| {
+                        tray.appearance = appearance.clone();
+                        tray.refresh_tray_level(true);
+                    });
                     panel.send(panel::Message::Update(
                         snapshot.clone(),
                         appearance.clone(),

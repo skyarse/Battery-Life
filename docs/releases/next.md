@@ -1,6 +1,7 @@
 ### Changed
 
 - Increased contrast and saturation of the color tray battery icons (and matched the low-battery bar height to the other levels) so they remain clearly legible on light and gray panels as well as dark panels.
+- Smoothed tray icon level transitions with a 15-minute sleep grace window for recently active devices and a 5% upward hysteresis buffer so sleeping mice or voltage bounces near 50% no longer flicker the icon between orange and green.
 - Throttled unchanged `devices.json` writes to at most once every 15 minutes (while persisting battery/state changes immediately) and pruned expired charge samples across offline devices as well.
 - Filtered system D-Bus `PropertiesChanged` and tray `NameOwnerChanged` subscriptions so unrelated signals (such as Bluetooth RSSI churn or internal laptop battery ticks) no longer trigger unnecessary wakeups or HID scans.
 

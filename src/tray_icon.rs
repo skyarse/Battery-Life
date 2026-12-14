@@ -14,6 +14,8 @@ pub const DEFAULT_NOTIFICATION_THRESHOLD: u8 = 25;
 pub const THRESHOLD_OPTIONS: [u8; 7] = [0, 10, 15, 20, 25, 30, 40];
 pub const DEFAULT_POLL_INTERVAL_SECS: u16 = 30;
 pub const POLL_INTERVAL_OPTIONS: [u16; 4] = [15, 30, 60, 300];
+pub const SLEEP_GRACE_SECS: u64 = 15 * 60;
+const HYSTERESIS_PERCENT: u8 = 5;
 const MAX_CUSTOM_NAME_CHARS: usize = 80;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -56,17 +58,36 @@ impl TrayLevel {
         Self::from_devices_with_threshold(devices, LOW_BATTERY_PERCENT)
     }
 
+    #[cfg(test)]
     pub fn from_devices_with_threshold<'a>(
         devices: impl IntoIterator<Item = &'a Device>,
         low_threshold: u8,
     ) -> Self {
+        Self::from_devices_smoothed(devices, low_threshold, None, 0)
+    }
+
+    pub fn from_devices_smoothed<'a>(
+        devices: impl IntoIterator<Item = &'a Device>,
+        low_threshold: u8,
+        previous: Option<Self>,
+        now: u64,
+    ) -> Self {
         let low_cutoff = if low_threshold > 0 { low_threshold } else { LOW_BATTERY_PERCENT };
         let mut lowest: Option<u8> = None;
         let mut any_low = false;
-        for d in devices
-            .into_iter()
-            .filter(|d| matches!(d.state, State::Ready | State::Stale) && d.charging != Some(true))
-        {
+        for d in devices.into_iter().filter(|d| {
+            if d.charging == Some(true) {
+                return false;
+            }
+            match d.state {
+                State::Ready | State::Stale => true,
+                // Keep recently-sleeping wireless devices in the icon level for a short grace window.
+                State::Offline => d
+                    .updated_at
+                    .is_some_and(|ts| now > 0 && now.saturating_sub(ts) <= SLEEP_GRACE_SECS),
+                State::Missing | State::Unavailable | State::PermissionDenied => false,
+            }
+        }) {
             if d.is_low_battery_at(low_cutoff) {
                 any_low = true;
             }
@@ -77,12 +98,24 @@ impl TrayLevel {
         if any_low {
             return Self::Low;
         }
-        match lowest {
-            Some(p) if p <= low_cutoff => Self::Low,
-            Some(p) if p <= 50 => Self::Mid,
-            Some(p) if p <= 85 => Self::High,
-            Some(_) => Self::Full,
-            None => Self::High,
+        let Some(p) = lowest else {
+            return Self::High;
+        };
+        let raw = if p <= low_cutoff {
+            Self::Low
+        } else if p <= 50 {
+            Self::Mid
+        } else if p <= 85 {
+            Self::High
+        } else {
+            Self::Full
+        };
+        // Apply upward-only hysteresis so small voltage bounces right on a threshold do not flicker the icon.
+        match (previous, raw) {
+            (Some(Self::Low), Self::Mid) if p <= low_cutoff.saturating_add(HYSTERESIS_PERCENT) => Self::Low,
+            (Some(Self::Mid), Self::High) if p <= 50 + HYSTERESIS_PERCENT => Self::Mid,
+            (Some(Self::High), Self::Full) if p <= 85 + HYSTERESIS_PERCENT => Self::High,
+            _ => raw,
         }
     }
 
@@ -299,6 +332,48 @@ mod tests {
         let mut textual_low = Device::new("pad", "8BitDo Pro 2", "");
         textual_low.reading(None, Some("Low".into()), Some(false), true, "UPower");
         assert_eq!(TrayLevel::from_devices_with_threshold(&[textual_low], 10), TrayLevel::Low);
+    }
+
+    #[test]
+    fn tray_level_smooths_brief_sleep_and_threshold_voltage_bounce() {
+        let now = 10_000;
+        let mut mouse = Device::new("zaopin", "ZAOPIN Z2 Max", "");
+        mouse.reading(Some(50), None, Some(false), true, "USB HID");
+        mouse.updated_at = Some(now - 120);
+        let mut headset = Device::new("mchose", "MCHOSE V9 PRO", "");
+        headset.reading(Some(60), None, Some(false), true, "USB HID");
+        headset.updated_at = Some(now);
+
+        // Active at 50% -> Mid (orange).
+        let level = TrayLevel::from_devices_smoothed(&[mouse.clone(), headset.clone()], 25, None, now);
+        assert_eq!(level, TrayLevel::Mid);
+
+        // Mouse falls asleep for 2 minutes (within 15 min grace) -> icon stays Mid instead of flipping to green.
+        mouse.state = State::Offline;
+        let sleeping = TrayLevel::from_devices_smoothed(&[mouse.clone(), headset.clone()], 25, Some(level), now);
+        assert_eq!(sleeping, TrayLevel::Mid);
+
+        // After > 15 minutes offline, mouse is ignored and icon switches to High (60% headset).
+        let long_offline = TrayLevel::from_devices_smoothed(
+            &[mouse.clone(), headset.clone()],
+            25,
+            Some(sleeping),
+            now + SLEEP_GRACE_SECS + 1,
+        );
+        assert_eq!(long_offline, TrayLevel::High);
+
+        // Voltage bounce 50% -> 55% stays Mid (hysteresis); rising to 56%+ transitions cleanly to High.
+        mouse.state = State::Ready;
+        mouse.percent = Some(55);
+        assert_eq!(
+            TrayLevel::from_devices_smoothed(&[mouse.clone(), headset.clone()], 25, Some(TrayLevel::Mid), now),
+            TrayLevel::Mid
+        );
+        mouse.percent = Some(56);
+        assert_eq!(
+            TrayLevel::from_devices_smoothed(&[mouse, headset], 25, Some(TrayLevel::Mid), now),
+            TrayLevel::High
+        );
     }
 
     #[test]
