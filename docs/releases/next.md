@@ -4,5 +4,6 @@
 
 ### Fixed
 
+- Detected KDE Plasma's panel style (`plasmarc` and `plasma/desktoptheme/*/colors`) separately from the application color scheme so the tray popup matches dark-panel / light-window setups (such as Breeze Twilight) immediately on open.
 - Restored mouse-wheel scrolling inside open settings dropdowns (such as the notification threshold selector) while keeping closed dropdowns immune to accidental wheel changes.
 - Sized settings dropdown menus cleanly so all notification threshold options fit without clipping.
