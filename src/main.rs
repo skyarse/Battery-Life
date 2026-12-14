@@ -101,6 +101,7 @@ pub struct BatteryTray {
     tx: mpsc::Sender<Event>,
     appearance: Appearance,
     icon_theme_path: String,
+    tray_level: Option<TrayLevel>,
     has_panel: bool,
 }
 
@@ -118,9 +119,26 @@ impl BatteryTray {
         self.icon_theme_path.clone()
     }
 
+    pub fn refresh_tray_level(&mut self, reset_hysteresis: bool) {
+        let previous = (!reset_hysteresis).then_some(self.tray_level).flatten();
+        let level = TrayLevel::from_devices_smoothed(
+            self.snapshot.visible_devices(&self.appearance),
+            self.appearance.visual_low_threshold(),
+            previous,
+            self.snapshot.checked_at,
+        );
+        self.tray_level = Some(level);
+    }
+
     pub fn icon_name(&self) -> String {
-        let visible: Vec<_> = self.snapshot.visible_devices(&self.appearance).cloned().collect();
-        let level = TrayLevel::from_devices_with_threshold(&visible, self.appearance.visual_low_threshold());
+        let level = self.tray_level.unwrap_or_else(|| {
+            TrayLevel::from_devices_smoothed(
+                self.snapshot.visible_devices(&self.appearance),
+                self.appearance.visual_low_threshold(),
+                None,
+                self.snapshot.checked_at,
+            )
+        });
         if self.icon_theme_path.is_empty() {
             return level.fallback_system_icon().into();
         }
@@ -244,6 +262,7 @@ fn run() -> Result<()> {
             tx: tx.clone(),
             appearance,
             icon_theme_path: tray_icon::theme_path(),
+            tray_level: None,
             has_panel: true,
         },
         Builder::session()?.method_timeout(Duration::from_secs(3)),
@@ -346,14 +365,16 @@ fn monitor(
     }
     let mut autostart_enabled = autostart::is_enabled();
     let mut system_theme = theme::detect_system_theme(Some(&session));
+    let mut panel_system_theme = theme::detect_panel_theme(Some(&session));
     let mut resolved_theme = appearance.theme.resolve(system_theme);
+    let mut resolved_panel_theme = appearance.theme.resolve(panel_system_theme);
 
     // Populate localized UI strings and settings before the first hardware scan completes.
     panel.send(panel::Message::Update(
         snapshot.clone(),
         appearance.clone(),
         analytics_map.clone(),
-        resolved_theme,
+        resolved_panel_theme,
         autostart_enabled,
     ));
 
@@ -397,17 +418,25 @@ fn monitor(
                     .collect();
                 alerts.update(&next_snapshot.devices, &session, &appearance);
                 system_theme = theme::detect_system_theme(Some(&session));
+                panel_system_theme = theme::detect_panel_theme(Some(&session));
                 resolved_theme = appearance.theme.resolve(system_theme);
+                resolved_panel_theme = appearance.theme.resolve(panel_system_theme);
                 snapshot = next_snapshot;
                 window_event(WindowEvent::Update(&snapshot, &appearance, &analytics_map, resolved_theme));
                 panel.send(panel::Message::Update(
                     snapshot.clone(),
                     appearance.clone(),
                     analytics_map.clone(),
-                    resolved_theme,
+                    resolved_panel_theme,
                     autostart_enabled,
                 ));
-                if handle.update(|tray| tray.snapshot = snapshot.clone()).is_none() {
+                if handle
+                    .update(|tray| {
+                        tray.snapshot = snapshot.clone();
+                        tray.refresh_tray_level(false);
+                    })
+                    .is_none()
+                {
                     return;
                 }
                 next_scan = Instant::now() + appearance.poll_interval();
@@ -416,16 +445,48 @@ fn monitor(
                 Command::Refresh => {
                     let _ = scan_tx.send(());
                 }
-                Command::OpenWindow => window_event(WindowEvent::Show),
+                Command::OpenWindow => {
+                    system_theme = theme::detect_system_theme(Some(&session));
+                    let next_window_theme = appearance.theme.resolve(system_theme);
+                    if next_window_theme != resolved_theme {
+                        resolved_theme = next_window_theme;
+                        window_event(WindowEvent::Update(&snapshot, &appearance, &analytics_map, resolved_theme));
+                    }
+                    window_event(WindowEvent::Show);
+                }
                 Command::TestNotification => {
                     if let Err(error) = notifications::send_test(&session, &appearance) {
                         eprintln!("Battery Life: failed to send test notification: {error}");
                     }
                 }
                 Command::TogglePanel(x, y) => {
+                    panel_system_theme = theme::detect_panel_theme(Some(&session));
+                    let next_panel_theme = appearance.theme.resolve(panel_system_theme);
+                    if next_panel_theme != resolved_panel_theme {
+                        resolved_panel_theme = next_panel_theme;
+                        panel.send(panel::Message::Update(
+                            snapshot.clone(),
+                            appearance.clone(),
+                            analytics_map.clone(),
+                            resolved_panel_theme,
+                            autostart_enabled,
+                        ));
+                    }
                     panel.send(panel::Message::Toggle(x, y));
                 }
                 Command::ContextMenu(x, y) => {
+                    panel_system_theme = theme::detect_panel_theme(Some(&session));
+                    let next_panel_theme = appearance.theme.resolve(panel_system_theme);
+                    if next_panel_theme != resolved_panel_theme {
+                        resolved_panel_theme = next_panel_theme;
+                        panel.send(panel::Message::Update(
+                            snapshot.clone(),
+                            appearance.clone(),
+                            analytics_map.clone(),
+                            resolved_panel_theme,
+                            autostart_enabled,
+                        ));
+                    }
                     panel.send(panel::Message::ContextMenu(x, y));
                 }
                 Command::PanelUnavailable => {
@@ -438,7 +499,7 @@ fn monitor(
                             snapshot.clone(),
                             appearance.clone(),
                             analytics_map.clone(),
-                            resolved_theme,
+                            resolved_panel_theme,
                             autostart_enabled,
                         ));
                     }
@@ -449,7 +510,7 @@ fn monitor(
                             snapshot.clone(),
                             appearance.clone(),
                             analytics_map.clone(),
-                            resolved_theme,
+                            resolved_panel_theme,
                             autostart_enabled,
                         ));
                     }
@@ -496,12 +557,13 @@ fn monitor(
                     let _ = handle.update(|tray| {
                         tray.snapshot = snapshot.clone();
                         tray.appearance = appearance.clone();
+                        tray.refresh_tray_level(true);
                     });
                     panel.send(panel::Message::Update(
                         snapshot.clone(),
                         appearance.clone(),
                         analytics_map.clone(),
-                        resolved_theme,
+                        resolved_panel_theme,
                         autostart_enabled,
                     ));
                     window_event(WindowEvent::Update(&snapshot, &appearance, &analytics_map, resolved_theme));
@@ -524,7 +586,9 @@ fn monitor(
                         Command::SetTheme(value) => {
                             appearance.theme = value;
                             system_theme = theme::detect_system_theme(Some(&session));
+                            panel_system_theme = theme::detect_panel_theme(Some(&session));
                             resolved_theme = appearance.theme.resolve(system_theme);
+                            resolved_panel_theme = appearance.theme.resolve(panel_system_theme);
                         }
                         Command::SetLanguage(value) => appearance.language = value,
                         Command::SetThreshold(value) => {
@@ -558,12 +622,15 @@ fn monitor(
                     if recheck_alerts {
                         alerts.update(&snapshot.devices, &session, &appearance);
                     }
-                    let _ = handle.update(|tray| tray.appearance = appearance.clone());
+                    let _ = handle.update(|tray| {
+                        tray.appearance = appearance.clone();
+                        tray.refresh_tray_level(true);
+                    });
                     panel.send(panel::Message::Update(
                         snapshot.clone(),
                         appearance.clone(),
                         analytics_map.clone(),
-                        resolved_theme,
+                        resolved_panel_theme,
                         autostart_enabled,
                     ));
                     if let Err(error) = appearance.save() {

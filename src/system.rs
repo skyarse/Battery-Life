@@ -146,16 +146,26 @@ fn should_refresh_for_signal(message: &zbus::Message) -> bool {
         (Some("org.freedesktop.UPower"), Some("DeviceAdded" | "DeviceRemoved")) => true,
         (Some("org.freedesktop.DBus.ObjectManager"), Some("InterfacesAdded" | "InterfacesRemoved")) => true,
         (Some("org.freedesktop.DBus.Properties"), Some("PropertiesChanged")) => {
-            let Ok((changed_iface, _, _)) = message
+            let path = header.path().map(|p| p.as_str()).unwrap_or_default();
+            if path.ends_with("/DisplayDevice") || path.contains("/line_power_") {
+                return false;
+            }
+            let Ok((changed_iface, changed_props, invalidated_props)) = message
                 .body()
                 .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
             else {
                 return false;
             };
-            matches!(
-                changed_iface.as_str(),
-                "org.freedesktop.UPower.Device" | "org.bluez.Device1" | "org.bluez.Battery1"
-            )
+            let has_any = |keys: &[&str]| {
+                keys.iter()
+                    .any(|k| changed_props.contains_key(*k) || invalidated_props.iter().any(|inv| inv == k))
+            };
+            match changed_iface.as_str() {
+                "org.freedesktop.UPower.Device" => has_any(&["Percentage", "BatteryLevel", "State", "IsPresent"]),
+                "org.bluez.Device1" => has_any(&["Connected", "ServicesResolved", "Name", "Alias"]),
+                "org.bluez.Battery1" => has_any(&["Percentage"]),
+                _ => false,
+            }
         }
         (Some("org.freedesktop.login1.Manager"), Some("PrepareForSleep")) => {
             // Trigger refresh only on resume (active == false), not when entering sleep.
@@ -560,7 +570,7 @@ mod tests {
         spawn_watcher_on(watcher_conn, tx, Duration::from_millis(80), Duration::from_millis(300));
         std::thread::sleep(Duration::from_millis(120));
 
-        // Entering sleep must not trigger a refresh.
+        // Entering sleep and unrelated property churn (RSSI, UpdateTime, DisplayDevice) must not trigger a refresh.
         emitter_conn.emit_signal(
             None::<&str>,
             "/org/freedesktop/login1",
@@ -568,9 +578,28 @@ mod tests {
             "PrepareForSleep",
             &(true,),
         )?;
+        let rssi_props: HashMap<&str, zbus::zvariant::Value<'_>> =
+            HashMap::from([("RSSI", zbus::zvariant::Value::I16(-60))]);
+        let empty_invalid: Vec<&str> = Vec::new();
+        emitter_conn.emit_signal(
+            None::<&str>,
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            &("org.bluez.Device1", rssi_props, empty_invalid.clone()),
+        )?;
+        let display_props: HashMap<&str, zbus::zvariant::Value<'_>> =
+            HashMap::from([("Percentage", zbus::zvariant::Value::F64(80.0))]);
+        emitter_conn.emit_signal(
+            None::<&str>,
+            "/org/freedesktop/UPower/devices/DisplayDevice",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            &("org.freedesktop.UPower.Device", display_props, empty_invalid.clone()),
+        )?;
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
 
-        // Burst of resume + UPower signals should coalesce into a single refresh.
+        // Burst of resume + relevant UPower percentage signal should coalesce into a single refresh.
         emitter_conn.emit_signal(
             None::<&str>,
             "/org/freedesktop/login1",
@@ -578,14 +607,14 @@ mod tests {
             "PrepareForSleep",
             &(false,),
         )?;
-        let empty_props: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-        let empty_invalid: Vec<&str> = Vec::new();
+        let pct_props: HashMap<&str, zbus::zvariant::Value<'_>> =
+            HashMap::from([("Percentage", zbus::zvariant::Value::F64(75.0))]);
         emitter_conn.emit_signal(
             None::<&str>,
             "/org/freedesktop/UPower/devices/mouse_0",
             "org.freedesktop.DBus.Properties",
             "PropertiesChanged",
-            &("org.freedesktop.UPower.Device", empty_props, empty_invalid),
+            &("org.freedesktop.UPower.Device", pct_props, empty_invalid),
         )?;
         assert!(matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Event::Command(Command::Refresh))));
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());

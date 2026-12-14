@@ -119,11 +119,12 @@ fn parse_mchose(report: &[u8]) -> Result<Reading> {
 }
 
 fn is_hidpp_offline(p: &[u8], slot: u8) -> bool {
-    p.len() >= 6
-        && matches!(p[0], 0x10 | 0x11)
-        && p[1] == slot
-        && p[2] == 0x8f
-        && matches!(p[5], 0x05 | 0x08..=0x0a)
+    if p.len() < 6 || !matches!(p[0], 0x10 | 0x11) || p[1] != slot {
+        return false;
+    }
+    // HID++ 1.0 errors (0x8f) and HID++ 2.0 errors (0xff) indicating an absent/sleeping slot.
+    (p[2] == 0x8f && matches!(p[5], 0x05 | 0x08..=0x0a))
+        || (p[2] == 0xff && matches!(p[5], 0x01 | 0x07 | 0x08 | 0x09))
 }
 
 pub fn parse_hidpp_slot(p: &[u8], slot: u8, feature: u8, software_id: u8) -> Option<Reading> {
@@ -437,6 +438,9 @@ mod tests {
         assert!(is_hidpp_offline(&[0x10, 1, 0x8f, 0x00, 0x0b, 0x08, 0x00], 1));
         assert!(is_hidpp_offline(&[0x10, 3, 0x8f, 0x00, 0x0b, 0x05, 0x00], 3));
         assert!(!is_hidpp_offline(&[0x10, 1, 0x8f, 0x00, 0x0b, 0x01, 0x00], 1));
+        assert!(is_hidpp_offline(&[0x11, 2, 0xff, 0x00, 0x0b, 0x09, 0x00], 2));
+        assert!(is_hidpp_offline(&[0x11, 4, 0xff, 0x00, 0x0b, 0x07, 0x00], 4));
+        assert!(!is_hidpp_offline(&[0x11, 2, 0xff, 0x00, 0x0b, 0x02, 0x00], 2));
 
         let unified = parse_hidpp_unified(&[0x11, 1, 7, 0x1b, 84, 0x04, 1], 7, 0x0b).unwrap();
         assert_eq!(unified.percent, Some(84));

@@ -33,7 +33,7 @@ use smithay_client_toolkit::{
     registry_handlers,
     seat::{
         Capability, SeatHandler, SeatState,
-        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        pointer::{AxisScroll, PointerEvent, PointerEventKind, PointerHandler},
     },
     shell::{
         WaylandSurface,
@@ -278,6 +278,7 @@ impl State {
         self.position = (local_x, local_y);
         self.output_size = (width, height);
         self.ui.set_settings(false);
+        self.ui.set_dropdown_open(false);
         self.ui.set_expanded_id("".into());
         self.window.dispatch_event(WindowEvent::ScaleFactorChanged {
             scale_factor: self.scale as f32,
@@ -345,6 +346,7 @@ impl State {
         self.background_attached = false;
         self.panel_geometry = None;
         self.configured = false;
+        self.ui.set_dropdown_open(false);
         let _ = self.ui.hide();
     }
 
@@ -551,15 +553,7 @@ fn plasma_uses_native_coordinates() -> bool {
     if !kde {
         return false;
     }
-    let mut directories = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config")))
-        .into_iter()
-        .collect::<Vec<_>>();
-    directories.extend(std::env::split_paths(
-        &std::env::var_os("XDG_CONFIG_DIRS").unwrap_or_else(|| "/etc/xdg".into()),
-    ));
-    directories
+    crate::theme::xdg_config_dirs()
         .into_iter()
         .find_map(|directory| {
             std::fs::read_to_string(directory.join("kdeglobals"))
@@ -626,9 +620,24 @@ fn popup_geometry_with_width(
     )
 }
 
+fn scroll_delta(axis: AxisScroll) -> f32 {
+    if axis.absolute != 0.0 {
+        -(axis.absolute as f32)
+    } else {
+        -(axis.discrete as f32 * 32.0)
+    }
+}
+
 #[cfg(test)]
 mod geometry_tests {
-    use super::{ActivationGeometry, popup_geometry, xwayland_clients_scale};
+    use super::{ActivationGeometry, AxisScroll, popup_geometry, scroll_delta, xwayland_clients_scale};
+
+    #[test]
+    fn scroll_delta_prefers_absolute_pixels_and_falls_back_to_discrete_steps() {
+        assert_eq!(scroll_delta(AxisScroll { absolute: 15.0, discrete: 1, stop: false }), -15.0);
+        assert_eq!(scroll_delta(AxisScroll { absolute: 0.0, discrete: -1, stop: false }), 32.0);
+        assert_eq!(scroll_delta(AxisScroll { absolute: 0.0, discrete: 0, stop: true }), 0.0);
+    }
 
     #[test]
     fn fractional_plasma_coordinates_center_popup_on_the_icon() {
@@ -861,15 +870,12 @@ impl PointerHandler for State {
                     }
                 }
                 PointerEventKind::Axis { horizontal, vertical, .. } => {
-                    // Settings fits without scrolling; ignore wheel input so focused ComboBoxes do not change unexpectedly.
-                    if self.ui.get_settings() {
+                    let delta_x = scroll_delta(horizontal);
+                    let delta_y = scroll_delta(vertical);
+                    if delta_x == 0.0 && delta_y == 0.0 {
                         continue;
                     }
-                    WindowEvent::PointerScrolled {
-                        position,
-                        delta_x: -(horizontal.absolute as f32),
-                        delta_y: -(vertical.absolute as f32),
-                    }
+                    WindowEvent::PointerScrolled { position, delta_x, delta_y }
                 }
             };
             self.window.dispatch_event(input);
@@ -888,7 +894,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     ) {
         match event {
             wl_keyboard::Event::Key { key: 1, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } => {
-                state.close()
+                if state.ui.get_dropdown_open() {
+                    state.window.dispatch_event(WindowEvent::KeyPressed {
+                        text: slint::platform::Key::Escape.into(),
+                    });
+                } else {
+                    state.close();
+                }
             }
             wl_keyboard::Event::Enter { surface, .. }
                 if state.layer.as_ref().is_some_and(|layer| layer.wl_surface() == &surface) =>

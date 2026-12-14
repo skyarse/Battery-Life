@@ -159,7 +159,7 @@ pub fn spawn(tray: BatteryTray, builder: zbus::blocking::connection::Builder<'_>
     let state = Arc::new(Mutex::new(tray));
     let connection = builder.serve_at(PATH, StatusNotifierItem(state.clone()))?.build()?;
     let dbus = zbus::blocking::fdo::DBusProxy::new(&connection)?;
-    let changes = dbus.receive_name_owner_changed()?;
+    let changes = dbus.receive_name_owner_changed_with_args(&[(0, WATCHER)])?;
     match register(&connection) {
         Ok(()) => {}
         Err(error) if is_watcher_missing(&error) => {
@@ -197,6 +197,7 @@ mod tests {
             tx,
             appearance: Appearance::default(),
             icon_theme_path: String::new(),
+            tray_level: None,
             has_panel: true,
         })));
         assert_eq!(item.menu().as_str(), "/NO_DBUSMENU");
@@ -261,6 +262,7 @@ mod tests {
                 tx,
                 appearance: Appearance::default(),
                 icon_theme_path: String::new(),
+                tray_level: None,
                 has_panel: true,
             },
             zbus::blocking::connection::Builder::address(address.as_str())?,
@@ -297,6 +299,7 @@ mod tests {
                 tx,
                 appearance: Appearance::default(),
                 icon_theme_path: String::new(),
+                tray_level: None,
                 has_panel: true,
             },
             zbus::blocking::connection::Builder::address(address.as_str())?,

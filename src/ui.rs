@@ -5,7 +5,7 @@ use crate::{
     theme::ResolvedTheme,
     tray_icon::Appearance,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -391,7 +391,7 @@ fn update(window: &DetailsWindow, shared: &Arc<Mutex<WindowState>>) {
     }
     window.set_show_usb_help(rows.is_empty() || has_access_issue);
     window.set_hidden_count(hidden_count as i32);
-    window.set_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
+    sync_device_rows(&window.get_rows(), rows, |model| window.set_rows(model));
     let interval = lang.format_interval(state.appearance.poll_interval_secs);
     let status = if state.snapshot.warnings.is_empty() {
         lang.t_fmt("status_auto", &[("interval", interval)])
@@ -404,4 +404,32 @@ fn update(window: &DetailsWindow, shared: &Arc<Mutex<WindowState>>) {
         )
     };
     window.set_status(SharedString::from(status));
+}
+
+fn sync_device_rows(current: &ModelRc<DeviceRow>, next: Vec<DeviceRow>, set_model: impl FnOnce(ModelRc<DeviceRow>)) {
+    let Some(model) = current.as_any().downcast_ref::<VecModel<DeviceRow>>() else {
+        set_model(ModelRc::from(Rc::new(VecModel::from(next))));
+        return;
+    };
+    let common = model.row_count().min(next.len());
+    for (idx, mut item) in next.iter().take(common).cloned().enumerate() {
+        if let Some(existing) = model.row_data(idx) {
+            let same_bars = existing.chart_bars.row_count() == item.chart_bars.row_count()
+                && (0..existing.chart_bars.row_count())
+                    .all(|i| existing.chart_bars.row_data(i) == item.chart_bars.row_data(i));
+            if same_bars {
+                item.chart_bars = existing.chart_bars.clone();
+            }
+            if existing == item {
+                continue;
+            }
+        }
+        model.set_row_data(idx, item);
+    }
+    while model.row_count() > next.len() {
+        model.remove(model.row_count() - 1);
+    }
+    for item in next.into_iter().skip(common) {
+        model.push(item);
+    }
 }
