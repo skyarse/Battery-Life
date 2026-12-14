@@ -6,7 +6,7 @@ use crate::{
     theme::{ResolvedTheme, ThemePreference},
     tray_icon::{Appearance, Orientation, POLL_INTERVAL_OPTIONS, Style, THRESHOLD_OPTIONS},
 };
-use slint::{ModelRc, SharedString, VecModel};
+use slint::{Model, ModelRc, SharedString, VecModel};
 use std::{cell::Cell, collections::BTreeMap, rc::Rc, sync::mpsc};
 
 slint::slint! {
@@ -18,6 +18,12 @@ slint::slint! {
         in property <bool> light-theme: false;
         in property <int> max-visible-items: 7;
         callback selected(int);
+        callback popup-open-changed(bool);
+
+        property <bool> popup-open: popup.is-open;
+        changed popup-open => {
+            root.popup-open-changed(self.popup-open);
+        }
 
         property <int> visible-items: min(root.max-visible-items, root.model.length);
         property <length> item-height: 32px;
@@ -239,6 +245,7 @@ slint::slint! {
         in-out property <bool> exit-menu: false;
         out property <length> desired-height: root.exit-menu ? 58px : root.settings ? panel-body.preferred-height : min(560px, 102px + max(1, root.rows.length) * 44px + (root.expanded-id != "" ? 132px : 0px));
         in-out property <bool> settings: false;
+        in-out property <bool> dropdown-open: false;
         in-out property <string> expanded-id;
         public function apply-theme(light: bool) {
             Palette.color-scheme = light ? ColorScheme.light : ColorScheme.dark;
@@ -422,6 +429,7 @@ slint::slint! {
                             light-theme: root.light-theme;
                             model: root.orientation-options;
                             current-index: root.orientation;
+                            popup-open-changed(open) => { root.dropdown-open = open; }
                             selected(index) => { root.set-orientation(index); }
                         }
                     }
@@ -432,6 +440,7 @@ slint::slint! {
                             light-theme: root.light-theme;
                             model: root.style-options;
                             current-index: root.icon-style;
+                            popup-open-changed(open) => { root.dropdown-open = open; }
                             selected(index) => { root.set-style(index); }
                         }
                     }
@@ -442,6 +451,7 @@ slint::slint! {
                             light-theme: root.light-theme;
                             model: root.theme-options;
                             current-index: root.theme-index;
+                            popup-open-changed(open) => { root.dropdown-open = open; }
                             selected(index) => { root.set-theme(index); }
                         }
                     }
@@ -452,6 +462,7 @@ slint::slint! {
                             light-theme: root.light-theme;
                             model: root.language-options;
                             current-index: root.language-index;
+                            popup-open-changed(open) => { root.dropdown-open = open; }
                             selected(index) => { root.set-language(index); }
                         }
                     }
@@ -462,6 +473,7 @@ slint::slint! {
                             light-theme: root.light-theme;
                             model: root.threshold-options;
                             current-index: root.threshold-index;
+                            popup-open-changed(open) => { root.dropdown-open = open; }
                             selected(index) => { root.set-threshold(index); }
                         }
                     }
@@ -472,6 +484,7 @@ slint::slint! {
                             light-theme: root.light-theme;
                             model: root.poll-interval-options;
                             current-index: root.poll-interval-index;
+                            popup-open-changed(open) => { root.dropdown-open = open; }
                             selected(index) => { root.set-poll-interval(index); }
                         }
                     }
@@ -687,7 +700,7 @@ pub fn update(
     if !expanded.is_empty() && !rows.iter().any(|row| row.id == expanded) {
         panel.set_expanded_id("".into());
     }
-    panel.set_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
+    sync_panel_rows(&panel.get_rows(), rows, |model| panel.set_rows(model));
     panel.set_orientation(
         Orientation::OPTIONS
             .iter()
@@ -727,6 +740,25 @@ pub fn update(
     panel.set_notification_sound(appearance.notification_sound);
     panel.set_autostart(autostart);
     panel.set_hidden_count(hidden_count as i32);
+}
+
+fn sync_panel_rows(current: &ModelRc<PanelRow>, next: Vec<PanelRow>, set_model: impl FnOnce(ModelRc<PanelRow>)) {
+    let Some(model) = current.as_any().downcast_ref::<VecModel<PanelRow>>() else {
+        set_model(ModelRc::from(Rc::new(VecModel::from(next))));
+        return;
+    };
+    let common = model.row_count().min(next.len());
+    for (idx, item) in next.iter().take(common).enumerate() {
+        if model.row_data(idx).as_ref() != Some(item) {
+            model.set_row_data(idx, item.clone());
+        }
+    }
+    while model.row_count() > next.len() {
+        model.remove(model.row_count() - 1);
+    }
+    for item in next.into_iter().skip(common) {
+        model.push(item);
+    }
 }
 
 #[cfg(test)]
@@ -848,15 +880,26 @@ mod tests {
         panel.set_panel_height(settings_height_base);
         render();
 
-        // Clicking the alert-threshold dropdown opens all 7 items; scrolling over a closed dropdown does nothing.
+        // Clicking the alert-threshold dropdown opens all 7 items; Escape closes only the dropdown.
         let threshold_box_x = 140.0;
         let threshold_box_y = 335.0;
+        assert!(!panel.get_dropdown_open());
         click(threshold_box_x, threshold_box_y);
         render();
-        // Click the 7th row (index 6 = 40%) inside the open popup.
+        assert!(panel.get_dropdown_open());
+        surface.dispatch_event(WindowEvent::KeyPressed { text: slint::platform::Key::Escape.into() });
+        render();
+        assert!(!panel.get_dropdown_open());
+        assert!(!dismiss.get());
+
+        // Re-open and click the 7th row (index 6 = 40%) inside the open popup.
+        click(threshold_box_x, threshold_box_y);
+        render();
+        assert!(panel.get_dropdown_open());
         click(threshold_box_x, threshold_box_y - 16.0 + 4.0 + 6.0 * 32.0 + 16.0);
         assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetThreshold(40)))));
         render();
+        assert!(!panel.get_dropdown_open());
         // Mouse wheel over the closed dropdown must not change its value.
         for delta_y in [40.0_f32, -40.0_f32] {
             let position = LogicalPosition::new(threshold_box_x, threshold_box_y);

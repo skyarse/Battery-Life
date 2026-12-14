@@ -119,8 +119,10 @@ impl BatteryTray {
     }
 
     pub fn icon_name(&self) -> String {
-        let visible: Vec<_> = self.snapshot.visible_devices(&self.appearance).cloned().collect();
-        let level = TrayLevel::from_devices_with_threshold(&visible, self.appearance.visual_low_threshold());
+        let level = TrayLevel::from_devices_with_threshold(
+            self.snapshot.visible_devices(&self.appearance),
+            self.appearance.visual_low_threshold(),
+        );
         if self.icon_theme_path.is_empty() {
             return level.fallback_system_icon().into();
         }

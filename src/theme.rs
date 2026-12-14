@@ -66,25 +66,52 @@ fn portal_color_scheme(session: &Connection) -> Option<ResolvedTheme> {
     }
 }
 
-fn xdg_config_dirs() -> Vec<PathBuf> {
-    let mut dirs = env::var_os("XDG_CONFIG_HOME")
+pub(crate) fn xdg_config_home() -> Option<PathBuf> {
+    env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .into_iter()
-        .collect::<Vec<_>>();
-    dirs.extend(env::split_paths(&env::var_os("XDG_CONFIG_DIRS").unwrap_or_else(|| "/etc/xdg".into())));
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join(".config"))
+        })
+}
+
+pub(crate) fn xdg_config_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = xdg_config_home().into_iter().collect();
+    let system_dirs: Vec<PathBuf> = env::var_os("XDG_CONFIG_DIRS")
+        .map(|val| env::split_paths(&val).filter(|path| path.is_absolute()).collect())
+        .unwrap_or_default();
+    if system_dirs.is_empty() {
+        dirs.push(PathBuf::from("/etc/xdg"));
+    } else {
+        dirs.extend(system_dirs);
+    }
     dirs
 }
 
 fn xdg_data_dirs() -> Vec<PathBuf> {
-    let mut dirs = env::var_os("XDG_DATA_HOME")
+    let mut dirs: Vec<PathBuf> = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join(".local/share"))
+        })
         .into_iter()
-        .collect::<Vec<_>>();
-    dirs.extend(env::split_paths(
-        &env::var_os("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into()),
-    ));
+        .collect();
+    let system_dirs: Vec<PathBuf> = env::var_os("XDG_DATA_DIRS")
+        .map(|val| env::split_paths(&val).filter(|path| path.is_absolute()).collect())
+        .unwrap_or_default();
+    if system_dirs.is_empty() {
+        dirs.push(PathBuf::from("/usr/local/share"));
+        dirs.push(PathBuf::from("/usr/share"));
+    } else {
+        dirs.extend(system_dirs);
+    }
     dirs
 }
 

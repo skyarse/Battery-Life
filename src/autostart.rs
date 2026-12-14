@@ -36,16 +36,7 @@ fn sync_if_enabled_in(dir: &Path, executable: &Path) -> Result<()> {
 }
 
 fn autostart_dir() -> Option<PathBuf> {
-    env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|path| path.join(".config"))
-        })
-        .map(|config| config.join("autostart"))
+    crate::theme::xdg_config_home().map(|config| config.join("autostart"))
 }
 
 fn exec_path() -> Result<PathBuf> {

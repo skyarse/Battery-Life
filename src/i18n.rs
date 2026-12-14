@@ -153,12 +153,6 @@ fn translate_dynamic_protocol_message(lang: ResolvedLanguage, text: &str) -> Opt
     {
         return Some(lang.t_fmt("detail_mchose_unknown", &[("percent", percent.into()), ("status", status.into())]));
     }
-    if let Some(rest) = text.strip_prefix("Receiver did not confirm ZAOPIN Z2 Max (CID ")
-        && let Some((cid, tail)) = rest.split_once(", MID ")
-        && let Some(mid) = tail.strip_suffix(')')
-    {
-        return Some(lang.t_fmt("detail_zaopin_model_mismatch", &[("cid", cid.into()), ("mid", mid.into())]));
-    }
     if let Some(rest) = text.strip_prefix("Incomplete query write: ")
         && let Some((written, expected)) = rest.split_once('/')
     {

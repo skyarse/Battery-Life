@@ -155,10 +155,10 @@ fn estimate_eta(samples: &[Sample], device: &Device) -> Option<u64> {
 }
 
 pub fn format_eta(secs: u64, lang: ResolvedLanguage) -> String {
-    if secs < 3600 {
+    if secs < 3450 {
         let mins = ((secs + 150) / 300).max(1) * 5;
         lang.t_fmt("eta_minutes", &[("value", mins.to_string())])
-    } else if secs < 48 * 3600 {
+    } else if secs < 47 * 3600 + 1800 {
         let hours = ((secs + 1800) / 3600).max(1);
         lang.t_fmt("eta_hours", &[("value", hours.to_string())])
     } else {
@@ -256,5 +256,14 @@ mod tests {
         assert_eq!(info.bars.len(), SPARKLINE_BARS);
         assert_eq!(info.bars.first().copied(), Some(100));
         assert_eq!(info.bars.last().copied(), Some(51));
+    }
+
+    #[test]
+    fn format_eta_transitions_cleanly_at_hour_and_day_boundaries() {
+        assert_eq!(format_eta(3449, ResolvedLanguage::English), "~55 min");
+        assert_eq!(format_eta(3450, ResolvedLanguage::English), "~1 h");
+        assert_eq!(format_eta(3599, ResolvedLanguage::Russian), "~1 ч");
+        assert_eq!(format_eta(47 * 3600 + 1799, ResolvedLanguage::English), "~47 h");
+        assert_eq!(format_eta(47 * 3600 + 1800, ResolvedLanguage::English), "~2 d");
     }
 }

@@ -61,7 +61,8 @@ impl Target {
 
     fn built_in_id(self) -> Option<&'static str> {
         match self {
-            Self::Compx(_) => Some("zaopin"),
+            Self::Compx(rx) if rx.pid == 0xf517 => Some("zaopin"),
+            Self::Compx(_) => None,
             Self::Logitech(rx) if rx.pid == 0xc53f => Some("logitech"),
             Self::Logitech(_) => None,
             Self::Mchose => Some("mchose"),
@@ -117,16 +118,18 @@ fn failure_priority(state: State) -> u8 {
 fn identify_sysfs_uevent(uevent: &str) -> Option<&'static str> {
     if uevent.contains("0000291D:0000385D") {
         Some("mchose")
-    } else if COMPX_RECEIVERS
-        .iter()
-        .any(|rx| uevent.contains(&format!("{:08X}:{:08X}", rx.vid, rx.pid)))
-    {
+    } else if uevent.contains("00003554:0000F517") {
         Some("zaopin")
     } else if uevent.contains("0000046D:0000C53F") {
         Some("logitech")
     } else {
         identify(uevent)
     }
+}
+
+fn is_permission_denied(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}");
+    text.to_lowercase().contains("permission denied") || text.contains("os error 13")
 }
 
 fn apply_error(row: &mut Device, error: anyhow::Error) {
@@ -137,14 +140,13 @@ fn apply_error(row: &mut Device, error: anyhow::Error) {
         }
         return;
     }
-    let text = format!("{error:#}");
-    let (next_state, next_detail) = if text.to_lowercase().contains("permission denied") || text.contains("os error 13") {
+    let (next_state, next_detail) = if is_permission_denied(&error) {
         (
             State::PermissionDenied,
             "Install the udev rules from the README and reconnect the device".into(),
         )
     } else {
-        (State::Unavailable, text)
+        (State::Unavailable, format!("{error:#}"))
     };
     if failure_priority(next_state) >= failure_priority(row.state) {
         row.state = next_state;
@@ -193,6 +195,7 @@ pub fn scan(rows: &mut Vec<Device>, warnings: &mut Vec<String>) {
         }
     };
     let mut attempted = HashSet::new();
+    let mut probed_logitech_pids = HashSet::new();
     for info in api.device_list() {
         let Some(kind) = target(info) else { continue; };
         if !attempted.insert(info.path().to_bytes().to_vec()) {
@@ -246,10 +249,24 @@ pub fn scan(rows: &mut Vec<Device>, warnings: &mut Vec<String>) {
                         }
                     }
                     Err(error) => {
-                        if let Some(row) = rows.iter_mut().find(|r| r.id == "zaopin")
-                            && row.state != State::Ready
-                        {
-                            apply_error(row, error);
+                        if rx.pid == 0xf517 {
+                            if let Some(row) = rows.iter_mut().find(|r| r.id == "zaopin")
+                                && row.state != State::Ready
+                            {
+                                apply_error(row, error);
+                            }
+                        } else if is_permission_denied(&error) {
+                            let auto_id = format!("auto-compx-{:04x}-{:04x}", rx.vid, rx.pid);
+                            let name = info
+                                .product_string()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(rx.label)
+                                .to_owned();
+                            let row = upsert_auto_device(rows, &auto_id, &name);
+                            if row.state != State::Ready {
+                                apply_error(row, error);
+                            }
                         }
                     }
                 }
@@ -259,22 +276,39 @@ pub fn scan(rows: &mut Vec<Device>, warnings: &mut Vec<String>) {
                 if is_g304_rx && rows.iter().any(|r| r.id == "logitech" && r.state == State::Ready) {
                     continue;
                 }
+                if !is_g304_rx && probed_logitech_pids.contains(&rx.pid) {
+                    continue;
+                }
                 let dev = match info.open_device(&api) {
                     Ok(dev) => dev,
                     Err(error) => {
-                        if is_g304_rx
-                            && let Some(row) = rows.iter_mut().find(|r| r.id == "logitech")
-                            && row.state != State::Ready
+                        let err: anyhow::Error = error.into();
+                        if is_g304_rx {
+                            if let Some(row) = rows.iter_mut().find(|r| r.id == "logitech")
+                                && row.state != State::Ready
+                            {
+                                apply_error(row, err);
+                            }
+                        } else if is_permission_denied(&err)
+                            && !rows.iter().any(|r| {
+                                r.state == State::Ready && r.name.to_ascii_lowercase().contains("logitech")
+                            })
                         {
-                            apply_error(row, error.into());
+                            let auto_id = format!("auto-logitech-{:04x}", rx.pid);
+                            let row = upsert_auto_device(rows, &auto_id, rx.label);
+                            if row.state != State::Ready {
+                                apply_error(row, err);
+                            }
                         }
                         continue;
                     }
                 };
+                let mut saw_hidpp_reply = false;
                 for slot in 1..=rx.max_slots {
                     let query_name = !is_g304_rx || rx.max_slots > 1;
                     match protocols::logitech_slot(&dev, slot, query_name) {
                         Ok(slot_reading) => {
+                            saw_hidpp_reply = true;
                             let resolved_name = slot_reading
                                 .name
                                 .unwrap_or_else(|| format!("{} #{slot}", rx.label));
@@ -318,6 +352,9 @@ pub fn scan(rows: &mut Vec<Device>, warnings: &mut Vec<String>) {
                             }
                         }
                         Err(error) => {
+                            if error.is::<protocols::DeviceOffline>() {
+                                saw_hidpp_reply = true;
+                            }
                             if is_g304_rx
                                 && slot == 1
                                 && let Some(row) = rows.iter_mut().find(|r| r.id == "logitech")
@@ -327,6 +364,9 @@ pub fn scan(rows: &mut Vec<Device>, warnings: &mut Vec<String>) {
                             }
                         }
                     }
+                }
+                if saw_hidpp_reply {
+                    probed_logitech_pids.insert(rx.pid);
                 }
             }
             Target::Mchose | Target::Xbox => {
@@ -488,11 +528,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sysfs_fallback_recognizes_all_compx_and_logitech_receivers() {
-        assert_eq!(identify_sysfs_uevent("HID_ID=0003:00003554:0000F527\nHID_NAME=2.4G Receiver"), Some("zaopin"));
-        assert_eq!(identify_sysfs_uevent("HID_ID=0003:00003554:0000F5D5\nHID_NAME=2.4G Receiver"), Some("zaopin"));
+    fn sysfs_fallback_recognizes_built_in_receivers_without_mislabeling_other_compx() {
+        assert_eq!(identify_sysfs_uevent("HID_ID=0003:00003554:0000F517\nHID_NAME=2.4G Receiver"), Some("zaopin"));
+        assert_eq!(identify_sysfs_uevent("HID_ID=0003:00003554:0000F527\nHID_NAME=2.4G Receiver"), None);
         assert_eq!(identify_sysfs_uevent("HID_ID=0003:0000046D:0000C53F\nHID_NAME=USB Receiver"), Some("logitech"));
         assert_eq!(identify_sysfs_uevent("HID_ID=0003:0000291D:0000385D\nHID_NAME=Headset"), Some("mchose"));
+    }
+
+    #[test]
+    fn apply_error_respects_priority_and_detects_permission_denied() {
+        let mut dev = Device::new("zaopin", "ZAOPIN Z2 Max", "");
+        apply_error(&mut dev, anyhow::anyhow!("temporary timeout"));
+        assert_eq!(dev.state, State::Unavailable);
+
+        apply_error(&mut dev, anyhow::anyhow!("Permission denied (os error 13)"));
+        assert_eq!(dev.state, State::PermissionDenied);
+
+        // Lower-priority unavailable error must not overwrite PermissionDenied.
+        apply_error(&mut dev, anyhow::anyhow!("another timeout"));
+        assert_eq!(dev.state, State::PermissionDenied);
+
+        // Ready state is never downgraded by errors.
+        dev.reading(Some(80), None, Some(false), false, "USB HID");
+        apply_error(&mut dev, anyhow::anyhow!("Permission denied (os error 13)"));
+        assert_eq!(dev.state, State::Ready);
     }
 
     #[test]

@@ -25,6 +25,8 @@ struct SavedReading {
     updated_at: u64,
 }
 
+const HISTORY_TIMESTAMP_PERSIST_INTERVAL_SECS: u64 = 15 * 60;
+
 impl SavedReading {
     fn from_device(device: &Device) -> Option<Self> {
         if device.percent.is_none() && device.level.is_none() {
@@ -38,6 +40,14 @@ impl SavedReading {
             source: device.source.clone(),
             updated_at: device.updated_at?,
         })
+    }
+
+    fn same_value(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.percent == other.percent
+            && self.level == other.level
+            && self.approximate == other.approximate
+            && self.source == other.source
     }
 
     fn apply_to(&self, device: &mut Device) {
@@ -109,6 +119,14 @@ impl SampleHistory {
     pub fn record(&mut self, devices: &[Device], now: u64) -> bool {
         let cutoff = now.saturating_sub(MAX_SAMPLE_AGE_SECS);
         let mut changed = false;
+        self.0.retain(|_, entries| {
+            let before = entries.len();
+            entries.retain(|sample| sample.ts >= cutoff);
+            if entries.len() != before {
+                changed = true;
+            }
+            !entries.is_empty()
+        });
         for device in devices {
             if device.state != State::Ready {
                 continue;
@@ -118,11 +136,6 @@ impl SampleHistory {
             }
             let ts = device.updated_at.unwrap_or(now);
             let entries = self.0.entry(device.id.clone()).or_default();
-            let before_prune = entries.len();
-            entries.retain(|sample| sample.ts >= cutoff);
-            if entries.len() != before_prune {
-                changed = true;
-            }
             let should_push = match entries.last() {
                 None => true,
                 Some(last) => {
@@ -166,13 +179,19 @@ impl DeviceHistory {
     }
 
     pub fn update(&mut self, devices: &mut Vec<Device>) -> bool {
+        let mut added_auto = false;
         for (id, reading) in &self.0 {
             if let Some(name) = reading.as_ref().and_then(|r| r.name.as_deref())
                 && id.starts_with("auto-")
                 && !devices.iter().any(|device| device.id == *id)
             {
                 devices.push(Device::new(id, name, ""));
+                added_auto = true;
             }
+        }
+        if added_auto && let Some(auto_start) = devices.iter().position(|d| d.id.starts_with("auto-")) {
+            devices[auto_start..]
+                .sort_by(|left, right| left.name.cmp(&right.name).then_with(|| left.id.cmp(&right.id)));
         }
         let mut changed = false;
         for device in devices {
@@ -186,11 +205,19 @@ impl DeviceHistory {
             };
             match device.state {
                 State::Ready => {
-                    if let Some(reading) = SavedReading::from_device(device)
-                        && saved.as_ref() != Some(&reading)
-                    {
-                        *saved = Some(reading);
-                        changed = true;
+                    if let Some(reading) = SavedReading::from_device(device) {
+                        let persist = match saved.as_ref() {
+                            None => true,
+                            Some(prev) => {
+                                !prev.same_value(&reading)
+                                    || reading.updated_at.saturating_sub(prev.updated_at)
+                                        >= HISTORY_TIMESTAMP_PERSIST_INTERVAL_SECS
+                            }
+                        };
+                        if persist {
+                            *saved = Some(reading);
+                            changed = true;
+                        }
                     }
                 }
                 State::Missing | State::Offline => {
@@ -359,13 +386,20 @@ mod tests {
         assert!(samples.record(std::slice::from_ref(&dev), t0 + PERIODIC_SAMPLE_INTERVAL_SECS + 30));
         assert_eq!(samples.samples_for("zaopin").len(), 3);
 
-        // Samples older than 30 days are pruned on subsequent records.
+        // Samples older than 30 days are pruned across all devices, including offline ones.
+        let mut offline_dev = Device::new("old-mouse", "Old Mouse", "");
+        offline_dev.reading(Some(50), None, Some(false), false, "USB HID");
+        offline_dev.updated_at = Some(t0);
+        assert!(samples.record(std::slice::from_ref(&offline_dev), t0));
+        assert_eq!(samples.samples_for("old-mouse").len(), 1);
+
         let future = t0 + MAX_SAMPLE_AGE_SECS + 10_000;
         dev.reading(Some(75), None, Some(false), false, "USB HID");
         dev.updated_at = Some(future);
         assert!(samples.record(std::slice::from_ref(&dev), future));
         assert_eq!(samples.samples_for("zaopin").len(), 1);
         assert_eq!(samples.samples_for("zaopin")[0].ts, future);
+        assert!(samples.samples_for("old-mouse").is_empty());
 
         // Cap ring buffer size.
         for i in 1..=(MAX_SAMPLES_PER_DEVICE + 20) {
@@ -390,5 +424,39 @@ mod tests {
         assert!(reloaded.forget("zaopin"));
         assert!(reloaded.samples_for("zaopin").is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn device_history_throttles_unchanged_saves_and_keeps_offline_auto_sorted() {
+        let mut history = DeviceHistory::default();
+        let mut devices = expected();
+        let mut alpha = Device::new("auto-bt-a", "Alpha Buds", "");
+        alpha.reading(Some(80), None, Some(false), false, "BlueZ");
+        alpha.updated_at = Some(1_000);
+        let mut zeta = Device::new("auto-bt-z", "Zeta Mouse", "");
+        zeta.reading(Some(60), None, Some(false), false, "UPower");
+        zeta.updated_at = Some(1_000);
+        devices.push(alpha);
+        devices.push(zeta);
+        assert!(history.update(&mut devices));
+
+        // Unchanged readings 30s later do not trigger a disk rewrite.
+        devices[5].updated_at = Some(1_030);
+        devices[6].updated_at = Some(1_030);
+        assert!(!history.update(&mut devices));
+
+        // After 15 minutes, timestamp refresh persists.
+        devices[5].updated_at = Some(1_000 + HISTORY_TIMESTAMP_PERSIST_INTERVAL_SECS);
+        assert!(history.update(&mut devices));
+
+        // Restored offline auto-* devices remain sorted alphabetically with active ones.
+        let mut next = expected();
+        let mut zeta_online = Device::new("auto-bt-z", "Zeta Mouse", "");
+        zeta_online.reading(Some(58), None, Some(false), false, "UPower");
+        zeta_online.updated_at = Some(2_000);
+        next.push(zeta_online);
+        history.update(&mut next);
+        let auto_names: Vec<&str> = next.iter().filter(|d| d.id.starts_with("auto-")).map(|d| d.name.as_str()).collect();
+        assert_eq!(auto_names, vec!["Alpha Buds", "Zeta Mouse"]);
     }
 }

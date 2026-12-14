@@ -278,6 +278,7 @@ impl State {
         self.position = (local_x, local_y);
         self.output_size = (width, height);
         self.ui.set_settings(false);
+        self.ui.set_dropdown_open(false);
         self.ui.set_expanded_id("".into());
         self.window.dispatch_event(WindowEvent::ScaleFactorChanged {
             scale_factor: self.scale as f32,
@@ -345,6 +346,7 @@ impl State {
         self.background_attached = false;
         self.panel_geometry = None;
         self.configured = false;
+        self.ui.set_dropdown_open(false);
         let _ = self.ui.hide();
     }
 
@@ -551,15 +553,7 @@ fn plasma_uses_native_coordinates() -> bool {
     if !kde {
         return false;
     }
-    let mut directories = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config")))
-        .into_iter()
-        .collect::<Vec<_>>();
-    directories.extend(std::env::split_paths(
-        &std::env::var_os("XDG_CONFIG_DIRS").unwrap_or_else(|| "/etc/xdg".into()),
-    ));
-    directories
+    crate::theme::xdg_config_dirs()
         .into_iter()
         .find_map(|directory| {
             std::fs::read_to_string(directory.join("kdeglobals"))
@@ -900,7 +894,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     ) {
         match event {
             wl_keyboard::Event::Key { key: 1, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } => {
-                state.close()
+                if state.ui.get_dropdown_open() {
+                    state.window.dispatch_event(WindowEvent::KeyPressed {
+                        text: slint::platform::Key::Escape.into(),
+                    });
+                } else {
+                    state.close();
+                }
             }
             wl_keyboard::Event::Enter { surface, .. }
                 if state.layer.as_ref().is_some_and(|layer| layer.wl_surface() == &surface) =>

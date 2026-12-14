@@ -56,13 +56,27 @@ impl TrayLevel {
         Self::from_devices_with_threshold(devices, LOW_BATTERY_PERCENT)
     }
 
-    pub fn from_devices_with_threshold(devices: &[Device], low_threshold: u8) -> Self {
-        let lowest = devices
-            .iter()
-            .filter(|d| matches!(d.state, State::Ready | State::Stale) && d.charging != Some(true))
-            .filter_map(Device::effective_percent)
-            .min();
+    pub fn from_devices_with_threshold<'a>(
+        devices: impl IntoIterator<Item = &'a Device>,
+        low_threshold: u8,
+    ) -> Self {
         let low_cutoff = if low_threshold > 0 { low_threshold } else { LOW_BATTERY_PERCENT };
+        let mut lowest: Option<u8> = None;
+        let mut any_low = false;
+        for d in devices
+            .into_iter()
+            .filter(|d| matches!(d.state, State::Ready | State::Stale) && d.charging != Some(true))
+        {
+            if d.is_low_battery_at(low_cutoff) {
+                any_low = true;
+            }
+            if let Some(p) = d.effective_percent() {
+                lowest = Some(lowest.map_or(p, |cur| cur.min(p)));
+            }
+        }
+        if any_low {
+            return Self::Low;
+        }
         match lowest {
             Some(p) if p <= low_cutoff => Self::Low,
             Some(p) if p <= 50 => Self::Mid,
@@ -159,10 +173,17 @@ impl Appearance {
                 Self::default()
             }
         };
-        if !POLL_INTERVAL_OPTIONS.contains(&loaded.poll_interval_secs) {
-            loaded.poll_interval_secs = DEFAULT_POLL_INTERVAL_SECS;
-        }
+        loaded.sanitize();
         loaded
+    }
+
+    fn sanitize(&mut self) {
+        if !POLL_INTERVAL_OPTIONS.contains(&self.poll_interval_secs) {
+            self.poll_interval_secs = DEFAULT_POLL_INTERVAL_SECS;
+        }
+        if !THRESHOLD_OPTIONS.contains(&self.notification_threshold) {
+            self.notification_threshold = DEFAULT_NOTIFICATION_THRESHOLD;
+        }
     }
 
     pub fn visual_low_threshold(&self) -> u8 {
@@ -273,11 +294,23 @@ mod tests {
         let mut offline_low = twenty_two;
         offline_low.state = State::Offline;
         assert_eq!(TrayLevel::from_devices_with_threshold(&[offline_low], 25), TrayLevel::High);
+
+        // Textual Low level must still show TrayLevel::Low even when numeric threshold is 10%.
+        let mut textual_low = Device::new("pad", "8BitDo Pro 2", "");
+        textual_low.reading(None, Some("Low".into()), Some(false), true, "UPower");
+        assert_eq!(TrayLevel::from_devices_with_threshold(&[textual_low], 10), TrayLevel::Low);
     }
 
     #[test]
     fn custom_names_hidden_devices_and_thresholds_behave_consistently() {
-        let mut appearance = Appearance::default();
+        let mut appearance = Appearance {
+            notification_threshold: 18,
+            poll_interval_secs: 42,
+            ..Appearance::default()
+        };
+        appearance.sanitize();
+        assert_eq!(appearance.notification_threshold, DEFAULT_NOTIFICATION_THRESHOLD);
+        assert_eq!(appearance.poll_interval_secs, DEFAULT_POLL_INTERVAL_SECS);
         assert_eq!(appearance.visual_low_threshold(), 25);
         appearance.notification_threshold = 0;
         assert_eq!(appearance.visual_low_threshold(), LOW_BATTERY_PERCENT);
