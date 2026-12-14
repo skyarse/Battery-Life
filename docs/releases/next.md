@@ -1,3 +1,7 @@
+### Changed
+
+- Increased contrast and saturation of the color tray battery icons (and matched the low-battery bar height to the other levels) so they remain clearly legible on light and gray panels as well as dark panels.
+
 ### Fixed
 
 - Restored mouse-wheel scrolling inside open settings dropdowns (such as the notification threshold selector) while keeping closed dropdowns immune to accidental wheel changes.
