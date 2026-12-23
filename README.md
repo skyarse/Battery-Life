@@ -6,6 +6,18 @@ Monitor battery levels of wireless peripherals from the KDE Plasma system tray o
 
 ## Quick start (Fedora KDE / Linux x86_64)
 
+### Flatpak
+
+Download `Battery-Life-<version>-x86_64.flatpak` and `SHA256SUMS` from a release that includes Flatpak bundles (or test builds from the `dev` branch in GitHub Actions):
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+flatpak install --user Battery-Life-<version>-x86_64.flatpak
+flatpak run io.github.skyarse.BatteryLife
+```
+
+### AppImage
+
 1. Download **Battery-Life-x86_64.AppImage** from the [latest release](https://github.com/skyarse/Battery-Life/releases/latest).
 2. Make it executable and run it (expand Plasma's system tray if the icon is hidden):
 
@@ -21,7 +33,11 @@ If FUSE is unavailable, run `./Battery-Life-x86_64.AppImage --appimage-extract-a
 If Battery Life reports that access permissions are required for a USB receiver or Bluetooth controller, install the udev rules once for your local session and reconnect the device:
 
 ```sh
+# Flatpak:
+flatpak run io.github.skyarse.BatteryLife --print-udev-rules > 70-battery-life.rules
+# AppImage:
 ./Battery-Life-x86_64.AppImage --print-udev-rules > 70-battery-life.rules
+
 sudo install -m 0644 70-battery-life.rules /etc/udev/rules.d/70-battery-life.rules
 sudo udevadm control --reload-rules
 ```

@@ -72,6 +72,12 @@ pub fn state_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| {
+            crate::theme::flatpak_app_id()?;
+            env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        })
+        .or_else(|| {
             env::var_os("HOME")
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute())

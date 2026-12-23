@@ -6,7 +6,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    fs,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -284,13 +285,43 @@ impl Appearance {
     }
 }
 
+fn stage_icons_for_host(source_root: &Path, cache_root: &Path) -> Option<PathBuf> {
+    let src_status = source_root.join("hicolor/scalable/status");
+    let entries = fs::read_dir(&src_status).ok()?;
+    let dest_root = cache_root.join("icons");
+    let dest_status = dest_root.join("hicolor/scalable/status");
+    fs::create_dir_all(&dest_status).ok()?;
+    let mut staged = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("svg") || !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name() else { continue; };
+        let Ok(bytes) = fs::read(&path) else { continue; };
+        let dest = dest_status.join(name);
+        if fs::read(&dest).ok().as_deref() != Some(bytes.as_slice()) {
+            fs::write(&dest, &bytes).ok()?;
+        }
+        staged += 1;
+    }
+    (staged > 0).then_some(dest_root)
+}
+
 pub fn theme_path() -> String {
     let installed = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent()?.join("../share/battery-life/icons").canonicalize().ok());
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/tray-icons");
-    installed
-        .unwrap_or(source)
+    let resolved = installed.unwrap_or(source);
+    let host_visible = if crate::theme::flatpak_app_id().is_some()
+        && let Some(cache_root) = crate::theme::flatpak_cache_root()
+    {
+        stage_icons_for_host(&resolved, &cache_root).unwrap_or(resolved)
+    } else {
+        resolved
+    };
+    host_visible
         .to_str()
         .map(str::to_owned)
         .filter(|path| Path::new(path).is_dir())
@@ -412,5 +443,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn stage_icons_for_host_copies_status_svgs_to_cache() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/tray-icons");
+        let cache = std::env::temp_dir().join(format!(
+            "battery-life-icons-stage-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache);
+        let staged = stage_icons_for_host(&source, &cache).expect("status icons must stage");
+        assert!(staged
+            .join("hicolor/scalable/status/battery_life_tray_normal-symbolic.svg")
+            .is_file());
+        let _ = fs::remove_dir_all(&cache);
     }
 }

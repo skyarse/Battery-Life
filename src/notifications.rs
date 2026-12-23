@@ -77,10 +77,15 @@ pub fn send_test(session: &Connection, appearance: &Appearance) -> zbus::Result<
     )
 }
 
+fn desktop_entry_name() -> String {
+    crate::theme::flatpak_app_id().unwrap_or_else(|| "battery-life".into())
+}
+
 fn send_notification(session: &Connection, summary: &str, body: &str, with_sound: bool) -> zbus::Result<()> {
     let sound = with_sound.then(sound_path).flatten();
+    let desktop_entry = desktop_entry_name();
     let mut hints = HashMap::from([
-        ("desktop-entry", Value::from("battery-life")),
+        ("desktop-entry", Value::from(desktop_entry.as_str())),
         ("urgency", Value::from(1u8)),
     ]);
     if with_sound {
@@ -111,6 +116,17 @@ fn send_notification(session: &Connection, summary: &str, body: &str, with_sound
     Ok(())
 }
 
+fn stage_sound_for_host(source: &Path, cache_root: &Path) -> Option<PathBuf> {
+    let bytes = std::fs::read(source).ok()?;
+    let dest_dir = cache_root.join("sounds");
+    std::fs::create_dir_all(&dest_dir).ok()?;
+    let dest = dest_dir.join("low-battery.wav");
+    if std::fs::read(&dest).ok().as_deref() != Some(bytes.as_slice()) {
+        std::fs::write(&dest, &bytes).ok()?;
+    }
+    Some(dest)
+}
+
 fn sound_path() -> Option<PathBuf> {
     let installed = std::env::current_exe().ok().and_then(|exe| {
         exe.parent()?
@@ -119,7 +135,13 @@ fn sound_path() -> Option<PathBuf> {
             .ok()
     });
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/sounds/low-battery.wav");
-    installed.or(Some(source)).filter(|path| path.is_file())
+    let resolved = installed.or(Some(source)).filter(|path| path.is_file())?;
+    if crate::theme::flatpak_app_id().is_some()
+        && let Some(cache_root) = crate::theme::flatpak_cache_root()
+    {
+        return stage_sound_for_host(&resolved, &cache_root).or(Some(resolved));
+    }
+    Some(resolved)
 }
 
 #[cfg(test)]
@@ -205,5 +227,18 @@ mod tests {
         let custom = Appearance { notification_threshold: 20, ..Appearance::default() };
         alerts.check(std::slice::from_ref(&device), now, &custom, |_| { sent += 1; Ok(()) });
         assert_eq!(sent, 1);
+    }
+
+    #[test]
+    fn stage_sound_for_host_copies_wave_file() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/sounds/low-battery.wav");
+        let cache = std::env::temp_dir().join(format!(
+            "battery-life-sound-stage-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache);
+        let staged = stage_sound_for_host(&source, &cache).expect("sound file must stage");
+        assert_eq!(std::fs::read(&staged).unwrap(), std::fs::read(&source).unwrap());
+        let _ = std::fs::remove_dir_all(&cache);
     }
 }

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Battery Life
+Comment=Wireless device battery levels
+Comment[ru]=Заряд беспроводных устройств
+Exec=battery-life
+Icon=io.github.skyarse.BatteryLife
+Terminal=false
+Categories=Utility;System;Monitor;
+StartupNotify=false
+StartupWMClass=io.github.skyarse.BatteryLife
