@@ -6,9 +6,17 @@ Monitor battery levels of wireless peripherals from the KDE Plasma system tray o
 
 ## Quick start (Fedora KDE / Linux x86_64)
 
-### Flatpak
+### Flatpak (Skyarse Apps)
 
-Download `Battery-Life-<version>-x86_64.flatpak` and `SHA256SUMS` from a release that includes Flatpak bundles (or test builds from the `dev` branch in GitHub Actions):
+Recommended for automatic updates in Discover. Open [Battery-Life.flatpakref](https://skyarse.github.io/flatpak-repo/Battery-Life.flatpakref) (or add the [Skyarse Apps](https://skyarse.github.io/flatpak-repo/) repository) in Discover, or install from the terminal:
+
+```sh
+flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+flatpak remote-add --user --if-not-exists skyarse https://skyarse.github.io/flatpak-repo/Skyarse.flatpakrepo
+flatpak install --user skyarse io.github.skyarse.BatteryLife//stable
+```
+
+Alternatively, download the standalone `Battery-Life-<version>-x86_64.flatpak` bundle and `SHA256SUMS` from the [latest release](https://github.com/skyarse/Battery-Life/releases/latest):
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
