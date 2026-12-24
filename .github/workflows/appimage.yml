@@ -188,8 +188,8 @@ jobs:
   appimage:
     if: needs.prepare.outputs.skip_build != 'true'
     needs: [prepare]
-    runs-on: ubuntu-26.04
-    timeout-minutes: 25
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -209,7 +209,17 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends desktop-file-utils libfontconfig1-dev squashfs-tools zsync
+          sudo apt-get install -y --no-install-recommends \
+            appstream \
+            appstream-compose \
+            desktop-file-utils \
+            flatpak \
+            gir1.2-flatpak-1.0 \
+            libfontconfig1-dev \
+            librsvg2-common \
+            python3-gi \
+            squashfs-tools \
+            zsync
           rustup toolchain install 1.99.1 --profile minimal --component clippy
           rustup default 1.99.1
 
@@ -221,9 +231,9 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-          key: cargo-${{ runner.os }}-26.04-${{ runner.arch }}-1.99.1-${{ hashFiles('Cargo.lock') }}
+          key: cargo-${{ runner.os }}-24.04-${{ runner.arch }}-1.99.1-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-${{ runner.os }}-26.04-${{ runner.arch }}-1.99.1-
+            cargo-${{ runner.os }}-24.04-${{ runner.arch }}-1.99.1-
 
       - name: Inject release version
         if: needs.prepare.outputs.should_release == 'true'
@@ -255,6 +265,19 @@ jobs:
           assert old_dependencies == new_dependencies, "Dependency versions must remain unchanged"
           cargo_path.write_text(updated_cargo)
           lock_path.write_text(updated_lock)
+          import datetime as dt
+          metainfo_path = Path("packaging/io.github.skyarse.BatteryLife.metainfo.xml")
+          metainfo = metainfo_path.read_text(encoding="utf-8")
+          if f'version="{version}"' not in metainfo:
+              today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+              updated_meta, meta_count = re.subn(
+                  r"  <releases>",
+                  f'  <releases>\n    <release version="{version}" date="{today}"/>',
+                  metainfo,
+                  count=1,
+              )
+              assert meta_count == 1, "Expected <releases> block in metainfo"
+              metainfo_path.write_text(updated_meta, encoding="utf-8")
           print(f"Prepared Battery Life v{version}")
           PYTHON
 
@@ -264,6 +287,8 @@ jobs:
           cargo test --release --locked
           cargo build --release --locked
           desktop-file-validate packaging/battery-life.desktop
+          desktop-file-validate packaging/io.github.skyarse.BatteryLife.desktop
+          appstreamcli validate --no-net packaging/io.github.skyarse.BatteryLife.metainfo.xml
 
       - name: Package AppImage
         env:
@@ -308,7 +333,38 @@ jobs:
           dist/Battery-Life-x86_64.AppImage --once | python3 -c 'import json, sys; rows = json.load(sys.stdin)["devices"]; assert {"zaopin", "logitech", "8bitdo", "ciy", "mchose"} <= {row["id"] for row in rows}'
           (cd dist && sha256sum Battery-Life-x86_64.AppImage > Battery-Life-x86_64.AppImage.sha256)
 
-      - name: Upload AppImage, update metadata and checksum
+      - name: Package and verify Flatpak
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(target/release/battery-life --version)
+          channel=dev
+          bundle="Battery-Life-${version}-dev-x86_64.flatpak"
+          if [[ "${GITHUB_REF}" == refs/heads/main ]]; then
+            channel=stable
+            bundle="Battery-Life-${version}-x86_64.flatpak"
+          fi
+          flatpak --user remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak --user install -y --no-related --no-deps flathub org.freedesktop.Platform//25.08
+          BATTERY_LIFE_CHANNEL="$channel" BATTERY_LIFE_BIN="$PWD/target/release/battery-life" \
+            bash packaging/build-flatpak.sh "$PWD/dist/$bundle"
+          flatpak --user install -y --no-deps --bundle "dist/$bundle"
+          app=io.github.skyarse.BatteryLife
+          flatpak --user info --show-ref "$app//$channel" | grep -Fx "app/$app/x86_64/$channel"
+          installed=$(flatpak --user info --show-location "$app//$channel")
+          cmp "$installed/files/bin/battery-life" target/release/battery-life
+          cmp "$installed/files/share/battery-life/sounds/low-battery.wav" packaging/sounds/low-battery.wav
+          test -s "$installed/files/share/licenses/$app/LICENSE"
+          desktop="$installed/export/share/applications/$app.desktop"
+          desktop-file-validate "$desktop"
+          python3 tests/flatpak_bundle.py "dist/$bundle" "$desktop"
+          test "$(flatpak run --user --branch="$channel" "$app" --version)" = "$version"
+          flatpak run --user --branch="$channel" "$app" --print-udev-rules | diff - packaging/70-battery-life.rules
+          flatpak run --user --branch="$channel" "$app" --once | python3 -c 'import json, sys; rows = json.load(sys.stdin)["devices"]; assert {"zaopin", "logitech", "8bitdo", "ciy", "mchose"} <= {row["id"] for row in rows}'
+          (cd dist && sha256sum Battery-Life-x86_64.AppImage Battery-Life-x86_64.AppImage.zsync "$bundle" > SHA256SUMS)
+          (cd dist && sha256sum --check SHA256SUMS)
+
+      - name: Upload AppImage, Flatpak, update metadata and checksums
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Battery-Life-x86_64
@@ -325,6 +381,7 @@ jobs:
     with:
       title: Trivy pre-release scan (${{ github.ref_name }})
       appimage-artifact: Battery-Life-x86_64
+      flatpak-artifact: Battery-Life-x86_64
       sarif-category: battery-life
 
   release:
@@ -338,7 +395,7 @@ jobs:
       group: release-main
       cancel-in-progress: false
     steps:
-      - name: Download scanned AppImage
+      - name: Download scanned packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: Battery-Life-x86_64
@@ -351,11 +408,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TARGET_SHA: ${{ needs.prepare.outputs.target_sha }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           RELEASE_MODE: ${{ needs.prepare.outputs.release_mode }}
         run: |
           set -euo pipefail
           sha256sum --check Battery-Life-x86_64.AppImage.sha256
+          sha256sum --check SHA256SUMS
+          bundle="Battery-Life-${RELEASE_VERSION}-x86_64.flatpak"
+          test -f "$bundle"
 
           if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null); then
             if [[ "$draft" == 'false' ]]; then
@@ -387,4 +448,4 @@ jobs:
             --latest \
             --title "Battery Life $RELEASE_TAG" "${notes_options[@]}" \
             Battery-Life-x86_64.AppImage Battery-Life-x86_64.AppImage.sha256 \
-            Battery-Life-x86_64.AppImage.zsync
+            Battery-Life-x86_64.AppImage.zsync "$bundle" SHA256SUMS

@@ -3,3 +3,6 @@
 /AppDir/
 *.AppImage
 *.AppImage.zsync
+
+__pycache__/
+*.pyc

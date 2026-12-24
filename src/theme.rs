@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::{env, fs, path::PathBuf};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
 use zbus::{blocking::Connection, zvariant::OwnedValue};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -66,20 +69,52 @@ fn portal_color_scheme(session: &Connection) -> Option<ResolvedTheme> {
     }
 }
 
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("HOME").map(PathBuf::from).filter(|path| path.is_absolute())
+}
+
+pub(crate) fn is_valid_flatpak_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.contains('.')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+pub(crate) fn flatpak_app_id() -> Option<String> {
+    if !Path::new("/.flatpak-info").is_file() {
+        return None;
+    }
+    env::var("FLATPAK_ID").ok().filter(|id| is_valid_flatpak_id(id))
+}
+
 pub(crate) fn xdg_config_home() -> Option<PathBuf> {
     env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .or_else(|| {
-            env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|path| path.join(".config"))
-        })
+        .or_else(|| home_dir().map(|path| path.join(".config")))
+}
+
+pub(crate) fn host_xdg_config_home() -> Option<PathBuf> {
+    if flatpak_app_id().is_some() {
+        return home_dir().map(|path| path.join(".config")).or_else(xdg_config_home);
+    }
+    xdg_config_home()
+}
+
+pub(crate) fn flatpak_cache_root() -> Option<PathBuf> {
+    let base = env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| home_dir().map(|path| path.join(".cache")))?;
+    Some(base.join("battery-life"))
 }
 
 pub(crate) fn xdg_config_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = xdg_config_home().into_iter().collect();
+    if let Some(host_config) = host_xdg_config_home()
+        && !dirs.contains(&host_config)
+    {
+        dirs.push(host_config);
+    }
     let system_dirs: Vec<PathBuf> = env::var_os("XDG_CONFIG_DIRS")
         .map(|val| env::split_paths(&val).filter(|path| path.is_absolute()).collect())
         .unwrap_or_default();
@@ -95,14 +130,15 @@ fn xdg_data_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .or_else(|| {
-            env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|path| path.join(".local/share"))
-        })
+        .or_else(|| home_dir().map(|path| path.join(".local/share")))
         .into_iter()
         .collect();
+    if flatpak_app_id().is_some()
+        && let Some(host_data) = home_dir().map(|path| path.join(".local/share"))
+        && !dirs.contains(&host_data)
+    {
+        dirs.push(host_data);
+    }
     let system_dirs: Vec<PathBuf> = env::var_os("XDG_DATA_DIRS")
         .map(|val| env::split_paths(&val).filter(|path| path.is_absolute()).collect())
         .unwrap_or_default();
