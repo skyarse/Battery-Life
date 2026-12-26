@@ -90,9 +90,15 @@ pub fn samples_path() -> Option<PathBuf> {
     state_path().map(|path| path.with_file_name("samples.json"))
 }
 
-const MAX_SAMPLES_PER_DEVICE: usize = 512;
+pub(crate) const RECHARGE_JUMP_THRESHOLD: u8 = 3;
+const MAX_SAMPLES_PER_DEVICE: usize = 768;
 const MAX_SAMPLE_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 const PERIODIC_SAMPLE_INTERVAL_SECS: u64 = 30 * 60;
+const DETAILED_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
+const COMPACT_BUCKET_SECS: u64 = 3 * 60 * 60;
+const EMERGENCY_RECENT_WINDOW_SECS: u64 = 24 * 60 * 60;
+const EMERGENCY_BUCKET_SECS: u64 = 60 * 60;
+const EMERGENCY_INNER_BUCKET_SECS: u64 = 10 * 60;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Sample {
@@ -102,13 +108,141 @@ pub struct Sample {
 }
 
 #[derive(Default, Deserialize, Serialize)]
+struct DeviceSamples {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_charged_at: Option<u64>,
+    #[serde(default)]
+    samples: Vec<Sample>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavedDeviceSamples {
+    Current(DeviceSamples),
+    Legacy(Vec<Sample>),
+}
+
+#[derive(Default, Serialize)]
 #[serde(transparent)]
-pub struct SampleHistory(BTreeMap<String, Vec<Sample>>);
+pub struct SampleHistory(BTreeMap<String, DeviceSamples>);
+
+pub(crate) fn infer_last_charged_at(samples: &[Sample]) -> Option<u64> {
+    let mut latest = None;
+    let mut prev_percent: Option<u8> = None;
+    for sample in samples {
+        if sample.charging == Some(true) {
+            latest = Some(latest.map_or(sample.ts, |prev: u64| prev.max(sample.ts)));
+        }
+        if let Some(p) = sample.percent {
+            if let Some(prev) = prev_percent
+                && p >= prev.saturating_add(RECHARGE_JUMP_THRESHOLD)
+            {
+                latest = Some(latest.map_or(sample.ts, |old: u64| old.max(sample.ts)));
+            }
+            prev_percent = Some(p);
+        }
+    }
+    latest
+}
+
+fn compact_older_than(samples: &mut Vec<Sample>, cutoff: u64, bucket_secs: u64) -> bool {
+    let split = samples.partition_point(|sample| sample.ts < cutoff);
+    if split < 2 {
+        return false;
+    }
+    let mut compacted = Vec::with_capacity(samples.len());
+    let mut idx = 0;
+    while idx < split {
+        let bucket_id = samples[idx].ts / bucket_secs;
+        let start = idx;
+        while idx < split && samples[idx].ts / bucket_secs == bucket_id {
+            idx += 1;
+        }
+        let slice = &samples[start..idx];
+        if slice.len() == 1 {
+            compacted.push(slice[0]);
+            continue;
+        }
+        if let Some(charge_pos) = slice.iter().rposition(|s| s.charging == Some(true)) {
+            compacted.push(slice[charge_pos]);
+            if charge_pos + 1 < slice.len() {
+                compacted.push(*slice.last().unwrap());
+            }
+            continue;
+        }
+        let first_pct = slice.iter().find_map(|s| s.percent);
+        let peak_pos = slice
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.percent.map(|p| (i, p)))
+            .max_by_key(|&(_, p)| p)
+            .map(|(i, _)| i);
+        if let (Some(first_p), Some(peak_i)) = (first_pct, peak_pos)
+            && let Some(peak_p) = slice[peak_i].percent
+            && peak_p >= first_p.saturating_add(RECHARGE_JUMP_THRESHOLD)
+        {
+            compacted.push(slice[0]);
+            if peak_i > 0 && peak_i + 1 < slice.len() {
+                compacted.push(slice[peak_i]);
+            }
+            compacted.push(*slice.last().unwrap());
+            continue;
+        }
+        compacted.push(*slice.last().unwrap());
+    }
+    if compacted.len() == split {
+        return false;
+    }
+    compacted.extend_from_slice(&samples[split..]);
+    *samples = compacted;
+    true
+}
+
+fn compact_samples(samples: &mut Vec<Sample>, now: u64) -> bool {
+    let mut changed = compact_older_than(samples, now.saturating_sub(DETAILED_WINDOW_SECS), COMPACT_BUCKET_SECS);
+    if samples.len() > MAX_SAMPLES_PER_DEVICE {
+        changed |= compact_older_than(
+            samples,
+            now.saturating_sub(EMERGENCY_RECENT_WINDOW_SECS),
+            EMERGENCY_BUCKET_SECS,
+        );
+    }
+    if samples.len() > MAX_SAMPLES_PER_DEVICE {
+        changed |= compact_older_than(samples, now.saturating_add(1), EMERGENCY_INNER_BUCKET_SECS);
+    }
+    if samples.len() > MAX_SAMPLES_PER_DEVICE {
+        let excess = samples.len() - MAX_SAMPLES_PER_DEVICE;
+        samples.drain(..excess);
+        changed = true;
+    }
+    changed
+}
 
 impl SampleHistory {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         match fs::File::open(path) {
-            Ok(file) => Ok(serde_json::from_reader(file)?),
+            Ok(file) => {
+                let raw: BTreeMap<String, SavedDeviceSamples> = serde_json::from_reader(file)?;
+                let map = raw
+                    .into_iter()
+                    .map(|(id, saved)| {
+                        let entry = match saved {
+                            SavedDeviceSamples::Current(mut current) => {
+                                if current.last_charged_at.is_none() {
+                                    current.last_charged_at = infer_last_charged_at(&current.samples);
+                                }
+                                current
+                            }
+                            SavedDeviceSamples::Legacy(samples) => DeviceSamples {
+                                last_charged_at: infer_last_charged_at(&samples),
+                                samples,
+                            },
+                        };
+                        (id, entry)
+                    })
+                    .collect();
+                Ok(Self(map))
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error.into()),
         }
@@ -119,7 +253,11 @@ impl SampleHistory {
     }
 
     pub fn samples_for(&self, id: &str) -> &[Sample] {
-        self.0.get(id).map(Vec::as_slice).unwrap_or(&[])
+        self.0.get(id).map(|entry| entry.samples.as_slice()).unwrap_or(&[])
+    }
+
+    pub fn last_charged_at(&self, id: &str) -> Option<u64> {
+        self.0.get(id).and_then(|entry| entry.last_charged_at)
     }
 
     pub fn forget(&mut self, id: &str) -> bool {
@@ -129,13 +267,13 @@ impl SampleHistory {
     pub fn record(&mut self, devices: &[Device], now: u64) -> bool {
         let cutoff = now.saturating_sub(MAX_SAMPLE_AGE_SECS);
         let mut changed = false;
-        self.0.retain(|_, entries| {
-            let before = entries.len();
-            entries.retain(|sample| sample.ts >= cutoff);
-            if entries.len() != before {
+        self.0.retain(|_, entry| {
+            let before = entry.samples.len();
+            entry.samples.retain(|sample| sample.ts >= cutoff);
+            if entry.samples.len() != before {
                 changed = true;
             }
-            !entries.is_empty()
+            !entry.samples.is_empty() || entry.last_charged_at.is_some()
         });
         for device in devices {
             if device.state != State::Ready {
@@ -145,8 +283,9 @@ impl SampleHistory {
                 continue;
             }
             let ts = device.updated_at.unwrap_or(now);
-            let entries = self.0.entry(device.id.clone()).or_default();
-            let should_push = match entries.last() {
+            let entry = self.0.entry(device.id.clone()).or_default();
+            let prev_percent = entry.samples.iter().rev().find_map(|s| s.percent);
+            let should_push = match entry.samples.last() {
                 None => true,
                 Some(last) => {
                     last.percent != device.percent
@@ -155,16 +294,23 @@ impl SampleHistory {
                 }
             };
             if should_push {
-                entries.push(Sample {
+                let recharged = device.charging == Some(true)
+                    || matches!(
+                        (prev_percent, device.percent),
+                        (Some(prev), Some(curr)) if curr >= prev.saturating_add(RECHARGE_JUMP_THRESHOLD)
+                    );
+                if recharged {
+                    entry.last_charged_at = Some(entry.last_charged_at.map_or(ts, |old| old.max(ts)));
+                }
+                entry.samples.push(Sample {
                     ts,
                     percent: device.percent,
                     charging: device.charging,
                 });
-                if entries.len() > MAX_SAMPLES_PER_DEVICE {
-                    let excess = entries.len() - MAX_SAMPLES_PER_DEVICE;
-                    entries.drain(..excess);
-                }
+                compact_samples(&mut entry.samples, now);
                 changed = true;
+            } else {
+                changed |= compact_samples(&mut entry.samples, now);
             }
         }
         changed
@@ -424,13 +570,15 @@ mod tests {
         assert_eq!(samples.samples_for("zaopin")[0].ts, future);
         assert!(samples.samples_for("old-mouse").is_empty());
 
-        // Cap ring buffer size.
+        // Compaction keeps long continuous runs well under the per-device cap while preserving full span.
         for i in 1..=(MAX_SAMPLES_PER_DEVICE + 20) {
             let ts = future + (i as u64) * PERIODIC_SAMPLE_INTERVAL_SECS;
             dev.updated_at = Some(ts);
             samples.record(std::slice::from_ref(&dev), ts);
         }
-        assert_eq!(samples.samples_for("zaopin").len(), MAX_SAMPLES_PER_DEVICE);
+        let compacted_len = samples.samples_for("zaopin").len();
+        assert!(compacted_len <= MAX_SAMPLES_PER_DEVICE);
+        assert!(compacted_len < MAX_SAMPLES_PER_DEVICE);
 
         // Persistence round-trip and forget.
         let dir = env::temp_dir().join(format!(
@@ -443,9 +591,97 @@ mod tests {
         samples.save(&path)?;
         let mut reloaded = SampleHistory::load(&path)?;
         fs::remove_dir_all(dir)?;
-        assert_eq!(reloaded.samples_for("zaopin").len(), MAX_SAMPLES_PER_DEVICE);
+        assert_eq!(reloaded.samples_for("zaopin").len(), compacted_len);
         assert!(reloaded.forget("zaopin"));
         assert!(reloaded.samples_for("zaopin").is_empty());
+        assert_eq!(reloaded.last_charged_at("zaopin"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn month_long_history_compacts_preserves_last_charge_and_handles_noisy_sensors() -> anyhow::Result<()> {
+        let mut samples = SampleHistory::default();
+        let mut dev = Device::new("zaopin", "ZAOPIN Z2 Max", "");
+        let t0 = 1_700_000_000_u64;
+        let day = 24 * 60 * 60_u64;
+
+        // Day 0: charged on cable, then unplugged at 100%.
+        dev.reading(Some(95), None, Some(true), false, "USB HID");
+        dev.updated_at = Some(t0);
+        samples.record(std::slice::from_ref(&dev), t0);
+        assert_eq!(samples.last_charged_at("zaopin"), Some(t0));
+
+        // Simulate 30 full days of 24/7 uptime with 30-minute ticks and gradual discharge 100% -> 40%.
+        let total_ticks = 30 * 48_u64;
+        for tick in 1..=total_ticks {
+            let ts = t0 + tick * PERIODIC_SAMPLE_INTERVAL_SECS;
+            let pct = 100 - ((tick * 60) / total_ticks) as u8;
+            dev.reading(Some(pct), None, Some(false), false, "USB HID");
+            dev.updated_at = Some(ts);
+            samples.record(std::slice::from_ref(&dev), ts);
+        }
+
+        let expected_charged_at = t0 + PERIODIC_SAMPLE_INTERVAL_SECS;
+        let stored = samples.samples_for("zaopin");
+        assert!(stored.len() <= MAX_SAMPLES_PER_DEVICE, "len={}", stored.len());
+        let span = stored.last().unwrap().ts - stored.first().unwrap().ts;
+        assert!(span >= 29 * day, "expected ~30d span, got {}d", span / day);
+        assert_eq!(samples.last_charged_at("zaopin"), Some(expected_charged_at));
+
+        let info = crate::analytics::analyze(stored, samples.last_charged_at("zaopin"), &dev);
+        assert_eq!(info.last_charged_at, Some(expected_charged_at));
+        assert_eq!(info.bars.len(), 20);
+        assert_eq!(info.bars.first().copied(), Some(95));
+        assert_eq!(info.bars.last().copied(), Some(40));
+        // 60% drop in 30 days -> 40% remaining should estimate ~20 days.
+        let eta_days = info.eta_secs.expect("ETA should be computed") / day;
+        assert!((18..=22).contains(&eta_days), "eta_days={eta_days}");
+
+        // Day 45 without recharge: Day 0 samples age out past 30 days, yet last_charged_at survives.
+        let day45 = t0 + 45 * day;
+        dev.reading(Some(20), None, Some(false), false, "USB HID");
+        dev.updated_at = Some(day45);
+        samples.record(std::slice::from_ref(&dev), day45);
+        assert_eq!(samples.last_charged_at("zaopin"), Some(expected_charged_at));
+
+        // Pathological noisy sensor flickering every 5 minutes for 30 days still keeps 30d span & last charge.
+        let mut noisy = Device::new("noisy", "Noisy Mouse", "");
+        noisy.reading(Some(90), None, Some(true), false, "USB HID");
+        noisy.updated_at = Some(t0);
+        samples.record(std::slice::from_ref(&noisy), t0);
+        for step in 1..=(30 * 24 * 12_u64) {
+            let ts = t0 + step * 300;
+            let pct = if step % 2 == 0 { 50 } else { 51 };
+            noisy.reading(Some(pct), None, Some(false), false, "USB HID");
+            noisy.updated_at = Some(ts);
+            samples.record(std::slice::from_ref(&noisy), ts);
+        }
+        let noisy_stored = samples.samples_for("noisy");
+        assert!(noisy_stored.len() <= MAX_SAMPLES_PER_DEVICE, "noisy len={}", noisy_stored.len());
+        let noisy_span = noisy_stored.last().unwrap().ts - noisy_stored.first().unwrap().ts;
+        assert!(noisy_span >= 29 * day, "noisy span={}d", noisy_span / day);
+        assert_eq!(samples.last_charged_at("noisy"), Some(t0));
+
+        // Legacy v1.1.1 samples.json format (plain array per device) loads and infers last_charged_at.
+        let dir = env::temp_dir().join(format!(
+            "battery-life-legacy-samples-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::create_dir(&dir)?;
+        let path = dir.join("samples.json");
+        fs::write(
+            &path,
+            r#"{"zaopin":[{"ts":1000,"percent":90,"charging":true},{"ts":2000,"percent":100,"charging":false}]}"#,
+        )?;
+        let legacy = SampleHistory::load(&path)?;
+        assert_eq!(legacy.samples_for("zaopin").len(), 2);
+        assert_eq!(legacy.last_charged_at("zaopin"), Some(2000));
+        legacy.save(&path)?;
+        let upgraded = SampleHistory::load(&path)?;
+        fs::remove_dir_all(dir)?;
+        assert_eq!(upgraded.samples_for("zaopin").len(), 2);
+        assert_eq!(upgraded.last_charged_at("zaopin"), Some(2000));
         Ok(())
     }
 
