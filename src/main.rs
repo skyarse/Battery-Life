@@ -414,7 +414,16 @@ fn monitor(
                 analytics_map = next_snapshot
                     .devices
                     .iter()
-                    .map(|device| (device.id.clone(), analytics::analyze(samples.samples_for(&device.id), device)))
+                    .map(|device| {
+                        (
+                            device.id.clone(),
+                            analytics::analyze(
+                                samples.samples_for(&device.id),
+                                samples.last_charged_at(&device.id),
+                                device,
+                            ),
+                        )
+                    })
                     .collect();
                 alerts.update(&next_snapshot.devices, &session, &appearance);
                 system_theme = theme::detect_system_theme(Some(&session));

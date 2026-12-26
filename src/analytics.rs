@@ -1,5 +1,5 @@
 use crate::{
-    history::Sample,
+    history::{RECHARGE_JUMP_THRESHOLD, Sample, infer_last_charged_at},
     i18n::ResolvedLanguage,
     model::{Device, State},
 };
@@ -9,7 +9,6 @@ const SPARKLINE_BARS: usize = 20;
 const MIN_NET_DROP: u8 = 10;
 const MIN_DISTINCT_DROPS: usize = 2;
 const MIN_ACTIVE_SECS: u64 = 15 * 60;
-const RECHARGE_JUMP_THRESHOLD: u8 = 3;
 const SLEEP_GAP_SECS: u64 = 6 * 60 * 60;
 const MAX_ETA_SECS: u64 = 365 * 24 * 60 * 60;
 
@@ -20,36 +19,19 @@ pub struct DeviceAnalytics {
     pub bars: Vec<u8>,
 }
 
-pub fn analyze(samples: &[Sample], device: &Device) -> DeviceAnalytics {
-    let last_charged_at = find_last_charged_at(samples, device);
+pub fn analyze(samples: &[Sample], stored_last_charged_at: Option<u64>, device: &Device) -> DeviceAnalytics {
+    let last_charged_at = find_last_charged_at(samples, stored_last_charged_at, device);
     let bars = build_sparkline(samples);
     let eta_secs = estimate_eta(samples, device);
     DeviceAnalytics { eta_secs, last_charged_at, bars }
 }
 
-fn find_last_charged_at(samples: &[Sample], device: &Device) -> Option<u64> {
-    if device.state == State::Ready
-        && device.charging == Some(true)
-        && let Some(ts) = device.updated_at
-    {
-        return Some(ts);
-    }
-    let mut latest = None;
-    let mut prev_percent: Option<u8> = None;
-    for sample in samples {
-        if sample.charging == Some(true) {
-            latest = Some(sample.ts);
-        }
-        if let Some(p) = sample.percent {
-            if let Some(prev) = prev_percent
-                && p >= prev.saturating_add(RECHARGE_JUMP_THRESHOLD)
-            {
-                latest = Some(sample.ts);
-            }
-            prev_percent = Some(p);
-        }
-    }
-    latest
+fn find_last_charged_at(samples: &[Sample], stored_last_charged_at: Option<u64>, device: &Device) -> Option<u64> {
+    let live = (device.state == State::Ready && device.charging == Some(true))
+        .then_some(device.updated_at)
+        .flatten();
+    let base = stored_last_charged_at.or_else(|| infer_last_charged_at(samples));
+    [base, live].into_iter().flatten().max()
 }
 
 fn build_sparkline(samples: &[Sample]) -> Vec<u8> {
@@ -196,7 +178,7 @@ mod tests {
         // 10% steps every 2 hours (like MCHOSE V9 PRO): 90 -> 80 -> 70 in 4 hours = 5%/h -> 70% = 14h.
         let samples = [pt(0, 90), pt(7_200, 80), pt(14_400, 70)];
         let device = ready_device(Some(70), Some(false));
-        let info = analyze(&samples, &device);
+        let info = analyze(&samples, None, &device);
         assert_eq!(info.eta_secs, Some(14 * 3600));
         assert_eq!(format_eta(info.eta_secs.unwrap(), ResolvedLanguage::English), "~14 h");
         assert_eq!(format_eta(info.eta_secs.unwrap(), ResolvedLanguage::Russian), "~14 ч");
@@ -212,7 +194,7 @@ mod tests {
             pt(14_400 + 12 * 3600, 80),
         ];
         let device = ready_device(Some(80), Some(false));
-        let info = analyze(&samples, &device);
+        let info = analyze(&samples, None, &device);
         assert_eq!(info.eta_secs, Some(16 * 3600));
     }
 
@@ -227,32 +209,36 @@ mod tests {
             pt(12_800, 95),
         ];
         let charging_dev = ready_device(Some(90), Some(true));
-        assert_eq!(analyze(&samples, &charging_dev).eta_secs, None);
+        assert_eq!(analyze(&samples, None, &charging_dev).eta_secs, None);
 
         // After recharge only 5% dropped (< 10% minimum), so ETA stays hidden; last_charged_at is tracked.
         let fresh_dev = ready_device(Some(95), Some(false));
-        let info = analyze(&samples, &fresh_dev);
+        let info = analyze(&samples, None, &fresh_dev);
         assert_eq!(info.eta_secs, None);
         assert_eq!(info.last_charged_at, Some(11_000));
+
+        // Stored last_charged_at survives even when samples are empty or older than 30 days.
+        let long_lived = analyze(&[], Some(11_000), &fresh_dev);
+        assert_eq!(long_lived.last_charged_at, Some(11_000));
     }
 
     #[test]
     fn noisy_or_flat_values_and_textual_devices_do_not_produce_eta() {
         let flat = [pt(0, 80), pt(1800, 80), pt(3600, 79), pt(5400, 80), pt(7200, 79)];
-        assert_eq!(analyze(&flat, &ready_device(Some(79), Some(false))).eta_secs, None);
+        assert_eq!(analyze(&flat, None, &ready_device(Some(79), Some(false))).eta_secs, None);
 
         // Single drop step is insufficient even if >= 10%.
         let single_step = [pt(0, 90), pt(3600, 80)];
-        assert_eq!(analyze(&single_step, &ready_device(Some(80), Some(false))).eta_secs, None);
+        assert_eq!(analyze(&single_step, None, &ready_device(Some(80), Some(false))).eta_secs, None);
 
         // Textual-only device (e.g. 8BitDo) never gets an ETA.
-        assert_eq!(analyze(&[], &ready_device(None, Some(false))).eta_secs, None);
+        assert_eq!(analyze(&[], None, &ready_device(None, Some(false))).eta_secs, None);
     }
 
     #[test]
     fn sparkline_downsamples_and_keeps_endpoints() {
         let samples: Vec<Sample> = (0..50).map(|i| pt(i * 600, 100 - i as u8)).collect();
-        let info = analyze(&samples, &ready_device(Some(51), Some(false)));
+        let info = analyze(&samples, None, &ready_device(Some(51), Some(false)));
         assert_eq!(info.bars.len(), SPARKLINE_BARS);
         assert_eq!(info.bars.first().copied(), Some(100));
         assert_eq!(info.bars.last().copied(), Some(51));
