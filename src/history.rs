@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     env, fs,
-    io::ErrorKind,
+    io::{BufWriter, ErrorKind, Write},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -23,6 +24,8 @@ struct SavedReading {
     approximate: bool,
     source: String,
     updated_at: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    poll_time: bool,
     #[serde(skip)]
     persisted_at: u64,
 }
@@ -42,6 +45,7 @@ impl SavedReading {
             approximate: device.approximate,
             source: device.source.clone(),
             updated_at,
+            poll_time: device.poll_time,
             persisted_at: updated_at,
         })
     }
@@ -52,6 +56,7 @@ impl SavedReading {
             && self.level == other.level
             && self.approximate == other.approximate
             && self.source == other.source
+            && self.poll_time == other.poll_time
     }
 
     fn apply_to(&self, device: &mut Device) {
@@ -63,6 +68,7 @@ impl SavedReading {
         device.approximate = self.approximate;
         device.source.clone_from(&self.source);
         device.updated_at = Some(self.updated_at);
+        device.poll_time = self.poll_time;
         device.charging = None;
     }
 }
@@ -90,14 +96,13 @@ pub fn samples_path() -> Option<PathBuf> {
     state_path().map(|path| path.with_file_name("samples.json"))
 }
 
-pub(crate) const RECHARGE_JUMP_THRESHOLD: u8 = 3;
+const RECHARGE_JUMP_THRESHOLD: u8 = 3;
 const MAX_SAMPLES_PER_DEVICE: usize = 768;
 const MAX_SAMPLE_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 const PERIODIC_SAMPLE_INTERVAL_SECS: u64 = 30 * 60;
 const DETAILED_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 const COMPACT_BUCKET_SECS: u64 = 3 * 60 * 60;
 const EMERGENCY_RECENT_WINDOW_SECS: u64 = 24 * 60 * 60;
-const EMERGENCY_BUCKET_SECS: u64 = 60 * 60;
 const EMERGENCY_INNER_BUCKET_SECS: u64 = 10 * 60;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -126,94 +131,61 @@ enum SavedDeviceSamples {
 #[serde(transparent)]
 pub struct SampleHistory(BTreeMap<String, DeviceSamples>);
 
-pub(crate) fn infer_last_charged_at(samples: &[Sample]) -> Option<u64> {
-    let mut latest = None;
-    let mut prev_percent: Option<u8> = None;
-    for sample in samples {
-        if sample.charging == Some(true) {
-            latest = Some(latest.map_or(sample.ts, |prev: u64| prev.max(sample.ts)));
-        }
-        if let Some(p) = sample.percent {
-            if let Some(prev) = prev_percent
-                && p >= prev.saturating_add(RECHARGE_JUMP_THRESHOLD)
-            {
-                latest = Some(latest.map_or(sample.ts, |old: u64| old.max(sample.ts)));
-            }
-            prev_percent = Some(p);
-        }
+fn rose(from: &Sample, to: &Sample) -> bool {
+    matches!((from.percent, to.percent), (Some(a), Some(b)) if b.saturating_sub(a) >= RECHARGE_JUMP_THRESHOLD)
+}
+
+pub(crate) fn explicit_charge(samples: &[Sample]) -> Option<u64> {
+    let index = samples.iter().rposition(|s| s.charging == Some(true))?;
+    let charged = &samples[index];
+    Some(match samples.get(index + 1) {
+        Some(unplugged) if rose(charged, unplugged) => unplugged.ts,
+        _ => charged.ts,
+    })
+}
+
+// A single upward step can be sensor noise. Confirm it with the next
+// independent measurement unless the device explicitly reported charging.
+fn charge_event(samples: &[Sample]) -> Option<u64> {
+    if let Some(ts) = explicit_charge(&samples[samples.len().saturating_sub(2)..]) {
+        return Some(ts);
     }
-    latest
+    let [.., baseline, previous, last] = samples else { return None; };
+    (last.ts > previous.ts && rose(baseline, previous) && rose(baseline, last)).then_some(previous.ts)
+}
+
+fn infer_last_charged_at(samples: &[Sample]) -> Option<u64> {
+    (1..=samples.len()).rev().find_map(|end| charge_event(&samples[..end]))
 }
 
 fn compact_older_than(samples: &mut Vec<Sample>, cutoff: u64, bucket_secs: u64) -> bool {
-    let split = samples.partition_point(|sample| sample.ts < cutoff);
-    if split < 2 {
+    // Preserve the oldest point and the raw tail needed for charge confirmation.
+    let before = samples.len();
+    let split = samples.partition_point(|sample| sample.ts < cutoff).min(before.saturating_sub(3));
+    if split < 3 {
         return false;
     }
-    let mut compacted = Vec::with_capacity(samples.len());
-    let mut idx = 0;
-    while idx < split {
-        let bucket_id = samples[idx].ts / bucket_secs;
-        let start = idx;
-        while idx < split && samples[idx].ts / bucket_secs == bucket_id {
-            idx += 1;
+    let mut write = 1;
+    for read in 1..split {
+        if read + 1 == split || samples[read].ts / bucket_secs != samples[read + 1].ts / bucket_secs {
+            samples[write] = samples[read];
+            write += 1;
         }
-        let slice = &samples[start..idx];
-        if slice.len() == 1 {
-            compacted.push(slice[0]);
-            continue;
-        }
-        if let Some(charge_pos) = slice.iter().rposition(|s| s.charging == Some(true)) {
-            compacted.push(slice[charge_pos]);
-            if charge_pos + 1 < slice.len() {
-                compacted.push(*slice.last().unwrap());
-            }
-            continue;
-        }
-        let first_pct = slice.iter().find_map(|s| s.percent);
-        let peak_pos = slice
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| s.percent.map(|p| (i, p)))
-            .max_by_key(|&(_, p)| p)
-            .map(|(i, _)| i);
-        if let (Some(first_p), Some(peak_i)) = (first_pct, peak_pos)
-            && let Some(peak_p) = slice[peak_i].percent
-            && peak_p >= first_p.saturating_add(RECHARGE_JUMP_THRESHOLD)
-        {
-            compacted.push(slice[0]);
-            if peak_i > 0 && peak_i + 1 < slice.len() {
-                compacted.push(slice[peak_i]);
-            }
-            compacted.push(*slice.last().unwrap());
-            continue;
-        }
-        compacted.push(*slice.last().unwrap());
     }
-    if compacted.len() == split {
+    if write == split {
         return false;
     }
-    compacted.extend_from_slice(&samples[split..]);
-    *samples = compacted;
+    samples.drain(write..split);
     true
 }
 
 fn compact_samples(samples: &mut Vec<Sample>, now: u64) -> bool {
     let mut changed = compact_older_than(samples, now.saturating_sub(DETAILED_WINDOW_SECS), COMPACT_BUCKET_SECS);
     if samples.len() > MAX_SAMPLES_PER_DEVICE {
-        changed |= compact_older_than(
-            samples,
-            now.saturating_sub(EMERGENCY_RECENT_WINDOW_SECS),
-            EMERGENCY_BUCKET_SECS,
-        );
+        changed |= compact_older_than(samples, now.saturating_sub(EMERGENCY_RECENT_WINDOW_SECS), COMPACT_BUCKET_SECS);
     }
     if samples.len() > MAX_SAMPLES_PER_DEVICE {
         changed |= compact_older_than(samples, now.saturating_add(1), EMERGENCY_INNER_BUCKET_SECS);
-    }
-    if samples.len() > MAX_SAMPLES_PER_DEVICE {
-        let excess = samples.len() - MAX_SAMPLES_PER_DEVICE;
-        samples.drain(..excess);
-        changed = true;
     }
     changed
 }
@@ -227,12 +199,8 @@ impl SampleHistory {
                     .into_iter()
                     .map(|(id, saved)| {
                         let entry = match saved {
-                            SavedDeviceSamples::Current(mut current) => {
-                                if current.last_charged_at.is_none() {
-                                    current.last_charged_at = infer_last_charged_at(&current.samples);
-                                }
-                                current
-                            }
+                            // Compaction can make unrelated readings adjacent. Never infer new jumps from it.
+                            SavedDeviceSamples::Current(current) => current,
                             SavedDeviceSamples::Legacy(samples) => DeviceSamples {
                                 last_charged_at: infer_last_charged_at(&samples),
                                 samples,
@@ -283,8 +251,13 @@ impl SampleHistory {
                 continue;
             }
             let ts = device.updated_at.unwrap_or(now);
+            if ts < cutoff || ts > now {
+                continue;
+            }
             let entry = self.0.entry(device.id.clone()).or_default();
-            let prev_percent = entry.samples.iter().rev().find_map(|s| s.percent);
+            if entry.samples.last().is_some_and(|last| ts < last.ts) {
+                continue;
+            }
             let should_push = match entry.samples.last() {
                 None => true,
                 Some(last) => {
@@ -294,19 +267,14 @@ impl SampleHistory {
                 }
             };
             if should_push {
-                let recharged = device.charging == Some(true)
-                    || matches!(
-                        (prev_percent, device.percent),
-                        (Some(prev), Some(curr)) if curr >= prev.saturating_add(RECHARGE_JUMP_THRESHOLD)
-                    );
-                if recharged {
-                    entry.last_charged_at = Some(entry.last_charged_at.map_or(ts, |old| old.max(ts)));
-                }
                 entry.samples.push(Sample {
                     ts,
                     percent: device.percent,
                     charging: device.charging,
                 });
+                if let Some(charged) = charge_event(&entry.samples) {
+                    entry.last_charged_at = Some(entry.last_charged_at.map_or(charged, |old| old.max(charged)));
+                }
                 compact_samples(&mut entry.samples, now);
                 changed = true;
             } else {
@@ -413,19 +381,107 @@ impl DeviceHistory {
     }
 }
 
+fn move_key<T>(map: &mut BTreeMap<String, T>, from: &str, to: &str) -> bool {
+    if !map.contains_key(to) && let Some(value) = map.remove(from) {
+        map.insert(to.to_owned(), value);
+        return true;
+    }
+    false
+}
+
+#[derive(Default)]
+pub struct Migration {
+    pub devices: bool,
+    pub samples: bool,
+    pub settings: bool,
+}
+
+pub fn migrate_ids(
+    devices: &[Device],
+    history: &mut DeviceHistory,
+    samples: &mut SampleHistory,
+    prefs: &mut crate::tray_icon::Appearance,
+) -> Migration {
+    let mut changed = Migration::default();
+    for device in devices {
+        let Some(old) = device.legacy_id.as_deref() else { continue; };
+        let id = &device.id;
+        // Never guess which of several candidates owned the old shared history.
+        if device.state == State::Missing || devices.iter().any(|other| {
+            other.id != *id && other.state != State::Missing
+                && (other.legacy_id.as_deref() == Some(old) || other.id == old)
+        }) || (history.0.contains_key(old) && history.0.contains_key(id)) {
+            continue;
+        }
+        let moved = move_key(&mut history.0, old, id);
+        if moved && let Some(Some(reading)) = history.0.get_mut(id) {
+            reading.name = Some(device.name.clone());
+        }
+        changed.devices |= moved;
+        changed.samples |= move_key(&mut samples.0, old, id);
+        changed.settings |= move_key(&mut prefs.custom_names, old, id);
+        for set in [&mut prefs.hidden_devices, &mut prefs.muted_devices] {
+            if set.remove(old) {
+                set.insert(id.clone());
+                changed.settings = true;
+            }
+        }
+    }
+    changed
+}
+
+pub fn load_protected<T: Default>(
+    path: &mut Option<PathBuf>,
+    load: impl FnOnce(&Path) -> anyhow::Result<T>,
+    warnings: &mut Vec<String>,
+) -> T {
+    let Some(file) = path.as_deref() else { return T::default(); };
+    let error = match load(file) {
+        Ok(value) => return value,
+        Err(error) => error,
+    };
+    eprintln!("Battery Life: {}: {error:#}", file.display());
+    // Our writes replace the inode by rename. Keep the original under a unique name first.
+    if error.downcast_ref::<serde_json::Error>().is_some_and(|e| !e.is_io())
+        && let Ok(original) = fs::symlink_metadata(file)
+        && original.is_file()
+    {
+        for suffix in 0..100 {
+            let backup = file.with_extension(format!("json.invalid-{suffix}"));
+            match fs::hard_link(file, &backup) {
+                Ok(()) => eprintln!("Battery Life: preserved {}", backup.display()),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    // A previous launch may have preserved this file without replacing it yet.
+                    if !fs::symlink_metadata(&backup).is_ok_and(|m| {
+                        m.dev() == original.dev() && m.ino() == original.ino()
+                    }) {
+                        continue;
+                    }
+                }
+                Err(_) => break,
+            }
+            warnings.push("Unreadable data was preserved in a .json.invalid-* file".into());
+            return T::default();
+        }
+    }
+    *path = None;
+    warnings.push("Could not read a state file. Saving that file is disabled for this session".into());
+    T::default()
+}
+
 pub fn save_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
     let dir = path.parent().expect("the state file has a parent directory");
     fs::create_dir_all(dir)?;
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temporary = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
-    let mut file = fs::File::create_new(&temporary)?;
-    let result = serde_json::to_writer(&mut file, value)
-        .map_err(anyhow::Error::from)
-        .and_then(|()| Ok(file.sync_all()?))
-        .and_then(|()| {
-            drop(file);
-            Ok(fs::rename(&temporary, path)?)
-        });
+    let mut writer = BufWriter::new(fs::File::create_new(&temporary)?);
+    let result = (|| -> anyhow::Result<()> {
+        serde_json::to_writer(&mut writer, value)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
     if result.is_err() {
         let _ = fs::remove_file(temporary);
     }
@@ -436,6 +492,72 @@ pub fn save_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::{i18n::ResolvedLanguage, model::expected};
+
+    #[test]
+    fn migrate_only_unambiguous_devices_and_keep_history_across_restart() -> anyhow::Result<()> {
+        let mut old = expected();
+        old[2].reading(Some(72), None, Some(false), false, "BlueZ");
+        let mut history = DeviceHistory::default();
+        let mut samples = SampleHistory::default();
+        let mut prefs = crate::tray_icon::Appearance::default();
+        history.update(&mut old);
+        samples.record(&old, crate::model::now());
+        prefs.muted_devices.insert("8bitdo".into());
+        prefs.hidden_devices.insert("8bitdo".into());
+        prefs.set_custom_name("8bitdo".into(), "Pad");
+        let mut one = Device::new("auto-bluetooth-1", "8BitDo Pro 2", "");
+        one.legacy_id = Some("8bitdo".into());
+        one.state = State::Unavailable;
+        let mut two = one.clone();
+        two.id = "auto-bluetooth-2".into();
+        let mut devices = vec![one, two];
+        migrate_ids(&devices, &mut history, &mut samples, &mut prefs);
+        assert!(prefs.is_hidden("8bitdo"));
+        assert_eq!(samples.samples_for("8bitdo").len(), 1);
+        devices.pop();
+        let changed = migrate_ids(&devices, &mut history, &mut samples, &mut prefs);
+        assert!(changed.devices && changed.samples && changed.settings);
+        let id = &devices[0].id;
+        assert_eq!(prefs.custom_names[id], "Pad");
+        assert!(prefs.is_hidden(id) && prefs.muted_devices.contains(id));
+        assert_eq!(samples.samples_for(id)[0].percent, Some(72));
+        let dir = env::temp_dir().join(format!("battery-life-migration-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let file = dir.join("devices.json");
+        history.save(&file)?;
+        let mut reloaded = DeviceHistory::load(&file)?;
+        let mut disconnected = expected();
+        reloaded.update(&mut disconnected);
+        assert_eq!(disconnected.last().unwrap().percent, Some(72));
+        assert_eq!(disconnected[2].state, State::Missing);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_state_is_preserved_or_writes_are_disabled() -> anyhow::Result<()> {
+        let dir = env::temp_dir().join(format!("battery-life-recovery-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let file = dir.join("samples.json");
+        let bad = br#"{"valid":[],"bad":{"samples":"wrong"}}"#;
+        fs::write(&file, bad)?;
+        fs::write(dir.join("samples.json.invalid-0"), "older")?;
+        let mut path = Some(file.clone());
+        let mut warnings = Vec::new();
+        let data = load_protected(&mut path, SampleHistory::load, &mut warnings);
+        load_protected(&mut path, SampleHistory::load, &mut Vec::new());
+        assert!(!dir.join("samples.json.invalid-2").exists());
+        data.save(path.as_ref().unwrap())?;
+        assert_eq!(fs::read(dir.join("samples.json.invalid-1"))?, bad);
+        assert_eq!(fs::read(dir.join("samples.json.invalid-0"))?, b"older");
+        assert!(SampleHistory::load(&file)?.0.is_empty());
+        let mut blocked = Some(dir.clone());
+        load_protected(&mut blocked, DeviceHistory::load, &mut warnings);
+        assert!(blocked.is_none());
+        assert_eq!(warnings.len(), 2);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn disconnect_after_restart_restores_reading_and_hides_unseen_devices() -> anyhow::Result<()> {
@@ -596,6 +718,34 @@ mod tests {
         assert!(reloaded.samples_for("zaopin").is_empty());
         assert_eq!(reloaded.last_charged_at("zaopin"), None);
         Ok(())
+    }
+
+    #[test]
+    fn noise_does_not_create_charge_events_or_truncate_the_month() {
+        for delta in [1, 3, 5, 10] {
+            let mut history = SampleHistory::default();
+            let mut device = Device::new("x", "Mouse", "");
+            for i in 0..=8640 {
+                let ts = 1_700_000_000 + i * 300;
+                device.reading(Some(if i % 2 == 0 { 50 } else { 50 + delta }), None, Some(false), true, "HID");
+                device.updated_at = Some(ts);
+                history.record(std::slice::from_ref(&device), ts);
+            }
+            let stored = history.samples_for("x");
+            assert!(stored.len() <= MAX_SAMPLES_PER_DEVICE);
+            assert_eq!(stored.last().unwrap().ts - stored[0].ts, MAX_SAMPLE_AGE_SECS);
+            assert_eq!(history.last_charged_at("x"), None);
+            assert_eq!(crate::analytics::analyze(stored, None, &device).last_charged_at, None);
+        }
+    }
+
+    #[test]
+    fn charge_between_polls_needs_confirmation() {
+        let mut points = [30, 95, 94].map(|p| Sample { ts: 0, percent: Some(p), charging: Some(false) });
+        points[1].ts = 300;
+        points[2].ts = 600;
+        assert_eq!(infer_last_charged_at(&points[..2]), None);
+        assert_eq!(infer_last_charged_at(&points), Some(300));
     }
 
     #[test]

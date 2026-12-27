@@ -1,6 +1,7 @@
 use crate::{
     model::{Device, State, identify},
     protocols,
+    system::{detected_id, find_bluetooth_id},
 };
 use hidapi::{BusType, DeviceInfo, HidApi};
 use serde::Serialize;
@@ -66,7 +67,7 @@ impl Target {
             Self::Logitech(rx) if rx.pid == 0xc53f => Some("logitech"),
             Self::Logitech(_) => None,
             Self::Mchose => Some("mchose"),
-            Self::Xbox => Some("8bitdo"),
+            Self::Xbox => None,
         }
     }
 }
@@ -161,17 +162,48 @@ fn normalize_name(name: &str) -> String {
         .collect()
 }
 
-fn has_ready_matching_device(rows: &[Device], name: &str) -> bool {
-    let target = normalize_name(name);
-    if target.is_empty() {
-        return false;
+fn same_model(left: &str, right: &str) -> bool {
+    let a = normalize_name(left);
+    let b = normalize_name(right);
+    let a = a.strip_prefix("logitech").unwrap_or(&a);
+    let b = b.strip_prefix("logitech").unwrap_or(&b);
+    !a.is_empty() && a == b
+}
+
+pub(crate) fn usb_receiver_key(path: &Path) -> Option<String> {
+    let resolved = path.canonicalize().ok()?;
+    let usb = resolved.ancestors().find(|p| p.join("idVendor").is_file() && p.join("idProduct").is_file())?;
+    // Multiple hidraw interfaces share this USB parent. Without a serial, use its port.
+    let serial = fs::read_to_string(usb.join("serial")).unwrap_or_default();
+    let serial = serial.trim();
+    let identity = if serial.trim_matches('0').is_empty() { usb.to_str()? } else { serial };
+    let vendor = fs::read_to_string(usb.join("idVendor")).ok()?;
+    let product = fs::read_to_string(usb.join("idProduct")).ok()?;
+    Some(detected_id("usb", &format!("{}:{}:{identity}", vendor.trim(), product.trim())))
+}
+
+fn receiver_key(info: &DeviceInfo) -> String {
+    let path = info.path().to_string_lossy();
+    if matches!(info.bus_type(), BusType::Bluetooth) {
+        return detected_id("hid", info.serial_number().filter(|s| !s.is_empty()).unwrap_or(&path));
     }
+    Path::new(path.as_ref()).file_name()
+        .and_then(|node| usb_receiver_key(&Path::new("/sys/class/hidraw").join(node)))
+        .unwrap_or_else(|| detected_id("hid", info.serial_number().filter(|s| !s.is_empty()).unwrap_or(&path)))
+}
+
+pub(crate) fn slot_id(receiver: &str, pid: u16, slot: u8) -> String {
+    format!("{receiver}-{pid:04x}-slot{slot}")
+}
+
+fn claim_system_reading(rows: &[Device], claimed: &mut HashSet<String>, receiver: &str, name: &str) -> bool {
+    // Each system reading can account for only one HID slot.
     rows.iter().any(|row| {
-        if row.state != State::Ready {
-            return false;
-        }
-        let existing = normalize_name(&row.name);
-        !existing.is_empty() && (existing == target || existing.contains(&target) || target.contains(&existing))
+        row.state == State::Ready && !row.id.starts_with("auto-bluetooth-")
+            && matches!(row.source.as_str(), "Linux power_supply" | "UPower")
+            && row.receiver.as_deref().is_none_or(|key| key == receiver)
+            && same_model(&row.name, name)
+            && claimed.insert(row.id.clone())
     })
 }
 
@@ -195,186 +227,122 @@ pub fn scan(rows: &mut Vec<Device>, warnings: &mut Vec<String>) {
         }
     };
     let mut attempted = HashSet::new();
-    let mut probed_logitech_pids = HashSet::new();
+    let mut claimed = HashSet::new();
+    let mut probed_logitech = HashSet::new();
     for info in api.device_list() {
         let Some(kind) = target(info) else { continue; };
         if !attempted.insert(info.path().to_bytes().to_vec()) {
             continue;
         }
+        let receiver = receiver_key(info);
         match kind {
             Target::Compx(rx) => {
-                let result = info
-                    .open_device(&api)
-                    .map_err(anyhow::Error::from)
+                if rows.iter().any(|r| r.receiver.as_ref() == Some(&receiver) && r.state == State::Ready) {
+                    continue;
+                }
+                let id = format!("{receiver}-compx-{:04x}", rx.pid);
+                let result = info.open_device(&api).map_err(anyhow::Error::from)
                     .and_then(|dev| protocols::compx(&dev));
                 match result {
                     Ok(reply) => {
-                        if protocols::is_zaopin_z2_max(info.product_id(), reply.cid, reply.mid) {
-                            if let Some(row) = rows.iter_mut().find(|r| r.id == "zaopin")
-                                && row.state != State::Ready
-                            {
-                                row.reading(
-                                    reply.reading.percent,
-                                    reply.reading.level,
-                                    reply.reading.charging,
-                                    reply.reading.approximate,
-                                    "USB HID · Compx",
-                                );
-                            }
+                        let z2 = protocols::is_zaopin_z2_max(rx.pid, reply.cid, reply.mid);
+                        let name = if z2 {
+                            "ZAOPIN Z2 Max"
                         } else {
-                            let auto_id = format!(
-                                "auto-compx-{:04x}-{:04x}-{:02x}-{:02x}",
-                                info.vendor_id(),
-                                info.product_id(),
-                                reply.cid,
-                                reply.mid
-                            );
-                            let name = protocols::compx_model_name(reply.cid, reply.mid)
-                                .map(str::to_owned)
-                                .or_else(|| {
-                                    let prod = info.product_string().unwrap_or_default().trim();
-                                    (!prod.is_empty()).then(|| prod.to_owned())
-                                })
-                                .unwrap_or_else(|| rx.label.to_owned());
-                            let row = upsert_auto_device(rows, &auto_id, &name);
-                            if row.state != State::Ready {
-                                row.reading(
-                                    reply.reading.percent,
-                                    reply.reading.level,
-                                    reply.reading.charging,
-                                    reply.reading.approximate,
-                                    "USB HID · Compx",
-                                );
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        if rx.pid == 0xf517 {
-                            if let Some(row) = rows.iter_mut().find(|r| r.id == "zaopin")
-                                && row.state != State::Ready
-                            {
-                                apply_error(row, error);
-                            }
-                        } else if is_permission_denied(&error) {
-                            let auto_id = format!("auto-compx-{:04x}-{:04x}", rx.vid, rx.pid);
-                            let name = info
-                                .product_string()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
+                            protocols::compx_model_name(reply.cid, reply.mid)
+                                .or_else(|| info.product_string().map(str::trim).filter(|s| !s.is_empty()))
                                 .unwrap_or(rx.label)
-                                .to_owned();
-                            let row = upsert_auto_device(rows, &auto_id, &name);
-                            if row.state != State::Ready {
-                                apply_error(row, error);
-                            }
+                        };
+                        if claim_system_reading(rows, &mut claimed, &receiver, name) {
+                            continue;
                         }
+                        let row = upsert_auto_device(rows, &id, name);
+                        row.legacy_id = Some(if z2 { "zaopin".into() } else {
+                            format!("auto-compx-{:04x}-{:04x}-{:02x}-{:02x}", rx.vid, rx.pid, reply.cid, reply.mid)
+                        });
+                        let r = reply.reading;
+                        row.reading(r.percent, r.level, r.charging, r.approximate, "USB HID · Compx");
                     }
+                    Err(error) if rx.pid == 0xf517 || is_permission_denied(&error) => {
+                        let name = if rx.pid == 0xf517 { "ZAOPIN Z2 Max" } else { rx.label };
+                        let row = upsert_auto_device(rows, &id, name);
+                        row.legacy_id = kind.built_in_id().map(str::to_owned);
+                        apply_error(row, error);
+                    }
+                    Err(_) => {}
                 }
             }
             Target::Logitech(rx) => {
-                let is_g304_rx = rx.pid == 0xc53f;
-                if is_g304_rx && rows.iter().any(|r| r.id == "logitech" && r.state == State::Ready) {
-                    continue;
-                }
-                if !is_g304_rx && probed_logitech_pids.contains(&rx.pid) {
+                let is_g304 = rx.pid == 0xc53f;
+                if probed_logitech.contains(&receiver) || (is_g304 && rows.iter().any(|r| {
+                    r.state == State::Ready && r.legacy_id.as_deref() == Some("logitech")
+                        && r.receiver.as_deref() == Some(&receiver)
+                })) {
                     continue;
                 }
                 let dev = match info.open_device(&api) {
                     Ok(dev) => dev,
                     Err(error) => {
-                        let err: anyhow::Error = error.into();
-                        if is_g304_rx {
-                            if let Some(row) = rows.iter_mut().find(|r| r.id == "logitech")
-                                && row.state != State::Ready
-                            {
-                                apply_error(row, err);
-                            }
-                        } else if is_permission_denied(&err)
-                            && !rows.iter().any(|r| {
-                                r.state == State::Ready && r.name.to_ascii_lowercase().contains("logitech")
-                            })
-                        {
-                            let auto_id = format!("auto-logitech-{:04x}", rx.pid);
-                            let row = upsert_auto_device(rows, &auto_id, rx.label);
-                            if row.state != State::Ready {
-                                apply_error(row, err);
-                            }
+                        let err = anyhow::Error::from(error);
+                        if is_g304 || (is_permission_denied(&err) && !rows.iter().any(|r| {
+                            r.state == State::Ready && r.receiver.as_deref() == Some(&receiver)
+                        })) {
+                            let name = if is_g304 { "Logitech G304" } else { rx.label };
+                            let id = slot_id(&receiver, rx.pid, u8::from(is_g304));
+                            let row = upsert_auto_device(rows, &id, name);
+                            row.legacy_id = kind.built_in_id().map(str::to_owned);
+                            apply_error(row, err);
                         }
                         continue;
                     }
                 };
-                let mut saw_hidpp_reply = false;
                 for slot in 1..=rx.max_slots {
-                    let query_name = !is_g304_rx || rx.max_slots > 1;
-                    match protocols::logitech_slot(&dev, slot, query_name) {
-                        Ok(slot_reading) => {
-                            saw_hidpp_reply = true;
-                            let resolved_name = slot_reading
-                                .name
-                                .unwrap_or_else(|| format!("{} #{slot}", rx.label));
-                            if is_g304_rx && slot == 1 {
-                                if let Some(row) = rows.iter_mut().find(|r| r.id == "logitech")
-                                    && row.state != State::Ready
-                                {
-                                    row.reading(
-                                        slot_reading.reading.percent,
-                                        slot_reading.reading.level,
-                                        slot_reading.reading.charging,
-                                        slot_reading.reading.approximate,
-                                        "USB HID · HID++",
-                                    );
-                                }
-                            } else if let Some(known_id) = identify(&resolved_name) {
-                                if let Some(row) = rows.iter_mut().find(|r| r.id == known_id)
-                                    && row.state != State::Ready
-                                {
-                                    row.reading(
-                                        slot_reading.reading.percent,
-                                        slot_reading.reading.level,
-                                        slot_reading.reading.charging,
-                                        slot_reading.reading.approximate,
-                                        "USB HID · HID++",
-                                    );
-                                }
-                            } else if !has_ready_matching_device(rows, &resolved_name) {
-                                // Skip if Linux hid-logitech-hidpp already exposed this device via sysfs/UPower.
-                                let auto_id = format!("auto-logitech-{:04x}-slot{slot}", rx.pid);
-                                let row = upsert_auto_device(rows, &auto_id, &resolved_name);
-                                if row.state != State::Ready {
-                                    row.reading(
-                                        slot_reading.reading.percent,
-                                        slot_reading.reading.level,
-                                        slot_reading.reading.charging,
-                                        slot_reading.reading.approximate,
-                                        "USB HID · HID++",
-                                    );
-                                }
+                    let id = slot_id(&receiver, rx.pid, slot);
+                    match protocols::logitech_slot(&dev, slot, !is_g304) {
+                        Ok(reply) => {
+                            probed_logitech.insert(receiver.clone());
+                            let name = reply.name.unwrap_or_else(|| {
+                                if is_g304 { "Logitech G304".into() } else { format!("{} #{slot}", rx.label) }
+                            });
+                            if claim_system_reading(rows, &mut claimed, &receiver, &name) {
+                                continue;
                             }
+                            let row = upsert_auto_device(rows, &id, &name);
+                            row.receiver = Some(receiver.clone());
+                            row.legacy_id = Some(identify(&name).map(str::to_owned)
+                                .unwrap_or_else(|| format!("auto-logitech-{:04x}-slot{slot}", rx.pid)));
+                            let r = reply.reading;
+                            row.reading(r.percent, r.level, r.charging, r.approximate, "USB HID · HID++");
                         }
                         Err(error) => {
                             if error.is::<protocols::DeviceOffline>() {
-                                saw_hidpp_reply = true;
+                                probed_logitech.insert(receiver.clone());
                             }
-                            if is_g304_rx
-                                && slot == 1
-                                && let Some(row) = rows.iter_mut().find(|r| r.id == "logitech")
-                                && row.state != State::Ready
-                            {
+                            if is_g304 {
+                                let row = upsert_auto_device(rows, &id, "Logitech G304");
+                                row.legacy_id = Some("logitech".into());
                                 apply_error(row, error);
                             }
                         }
                     }
                 }
-                if saw_hidpp_reply {
-                    probed_logitech_pids.insert(rx.pid);
-                }
             }
             Target::Mchose | Target::Xbox => {
-                let id = kind.built_in_id().expect("mchose/xbox have built-in IDs");
-                let Some(row) = rows.iter_mut().find(|r| r.id == id) else { continue; };
-                if row.state == State::Ready {
+                let (id, name, legacy) = if kind == Target::Xbox {
+                    let id = info.serial_number().and_then(find_bluetooth_id).unwrap_or(receiver);
+                    let name = info.product_string().filter(|s| !s.trim().is_empty()).unwrap_or("Xbox controller");
+                    (id, name, identify(name))
+                } else {
+                    if claim_system_reading(rows, &mut claimed, &receiver, "MCHOSE V9 PRO") {
+                        continue;
+                    }
+                    (format!("{receiver}-mchose"), "MCHOSE V9 PRO", Some("mchose"))
+                };
+                if rows.iter().any(|d| d.id == id && d.state == State::Ready) {
                     continue;
                 }
+                let row = upsert_auto_device(rows, &id, name);
+                row.legacy_id = legacy.map(str::to_owned);
                 let result = info.open_device(&api).map_err(anyhow::Error::from).and_then(|dev| {
                     match kind {
                         Target::Mchose => protocols::mchose(&dev),
@@ -404,7 +372,9 @@ pub fn scan(rows: &mut Vec<Device>, warnings: &mut Vec<String>) {
         for entry in entries.flatten() {
             let path = entry.path();
             let Ok(uevent) = fs::read_to_string(path.join("device/uevent")) else { continue; };
-            if let Some(row) = identify_sysfs_uevent(&uevent).and_then(|id| rows.iter_mut().find(|r| r.id == id))
+            if let Some(id) = identify_sysfs_uevent(&uevent)
+                && !rows.iter().any(|r| r.legacy_id.as_deref() == Some(id) || identify(&r.name) == Some(id) && r.state != State::Missing)
+                && let Some(row) = rows.iter_mut().find(|r| r.id == id)
                 && row.state == State::Missing
             {
                 row.state = State::Unavailable;
@@ -416,11 +386,11 @@ pub fn scan(rows: &mut Vec<Device>, warnings: &mut Vec<String>) {
     }
 }
 
-fn access_status(path: &Path) -> &'static str {
+fn access_status(path: &Path, needs_write: bool) -> &'static str {
     if !path.exists() {
         return "missing";
     }
-    match fs::OpenOptions::new().read(true).open(path) {
+    match fs::OpenOptions::new().read(true).write(needs_write).open(path) {
         Ok(_) => "ok",
         Err(error) if error.kind() == ErrorKind::PermissionDenied => "permission_denied",
         Err(_) => "unavailable",
@@ -461,7 +431,7 @@ pub fn inventory() -> serde_json::Value {
                 let matched = target(i);
                 interfaces.push(Interface {
                     node_exists: node_path.exists(),
-                    udev_access: access_status(node_path),
+                    udev_access: access_status(node_path, matched.is_some()),
                     path,
                     vendor_id: format!("{:04x}", i.vendor_id()),
                     product_id: format!("{:04x}", i.product_id()),
@@ -575,10 +545,47 @@ mod tests {
     }
 
     #[test]
+    fn receiver_identity_is_shared_by_interfaces_but_not_ports() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("receiver-test-{}", std::process::id()));
+        for port in ["one", "two"] {
+            let parent = dir.join(port);
+            fs::create_dir_all(parent.join("if1"))?;
+            fs::create_dir_all(parent.join("if2"))?;
+            fs::write(parent.join("idVendor"), "046d")?;
+            fs::write(parent.join("idProduct"), "c548")?;
+        }
+        let first = usb_receiver_key(&dir.join("one/if1")).unwrap();
+        assert_eq!(first, usb_receiver_key(&dir.join("one/if2")).unwrap());
+        assert_ne!(first, usb_receiver_key(&dir.join("two/if1")).unwrap());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn access_check_includes_write_for_supported_devices() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let file = std::env::temp_dir().join(format!("hid-access-test-{}", std::process::id()));
+        fs::write(&file, "")?;
+        assert_eq!(access_status(&file, true), "ok");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o400))?;
+        assert_eq!(access_status(&file, false), "ok");
+        if fs::OpenOptions::new().write(true).open(&file).is_err() {
+            assert_eq!(access_status(&file, true), "permission_denied");
+        }
+        fs::remove_file(file)?;
+        Ok(())
+    }
+
+    #[test]
     fn ready_device_deduplication_matches_normalized_names() {
         let mut mouse = Device::new("auto-upower-1", "Logitech MX Master 3S", "");
         mouse.reading(Some(85), None, Some(false), false, "UPower");
-        assert!(has_ready_matching_device(&[mouse.clone()], "MX Master 3S"));
-        assert!(!has_ready_matching_device(&[mouse], "MX Keys"));
+        let mut claimed = HashSet::new();
+        let rows = [mouse];
+        assert!(!claim_system_reading(&rows, &mut claimed, "rx1", "MX Master 3"));
+        assert!(!claim_system_reading(&rows, &mut claimed, "rx1", "MX Keys"));
+        assert!(claim_system_reading(&rows, &mut claimed, "rx1", "MX Master 3S"));
+        assert!(!claim_system_reading(&rows, &mut claimed, "rx2", "MX Master 3S"));
+        assert_ne!(slot_id("rx1", 0xc548, 1), slot_id("rx2", 0xc548, 1));
     }
 }

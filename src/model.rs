@@ -19,6 +19,10 @@ pub enum State {
 #[derive(Clone, Debug, Serialize)]
 pub struct Device {
     pub id: String,
+    #[serde(skip)]
+    pub legacy_id: Option<String>,
+    #[serde(skip)]
+    pub receiver: Option<String>,
     pub name: String,
     pub percent: Option<u8>,
     pub level: Option<String>,
@@ -28,12 +32,16 @@ pub struct Device {
     pub source: String,
     pub detail: String,
     pub updated_at: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub poll_time: bool,
 }
 
 impl Device {
     pub fn new(id: &str, name: &str, detail: &str) -> Self {
         Self {
             id: id.into(),
+            legacy_id: None,
+            receiver: None,
             name: name.into(),
             percent: None,
             level: None,
@@ -43,6 +51,7 @@ impl Device {
             source: String::new(),
             detail: detail.into(),
             updated_at: None,
+            poll_time: false,
         }
     }
 
@@ -65,6 +74,7 @@ impl Device {
         self.source = source.into();
         self.state = State::Ready;
         self.updated_at = Some(now());
+        self.poll_time = false;
         self.detail = if charging_only {
             "The receiver does not report a percentage while charging"
         } else if approximate {
@@ -75,7 +85,15 @@ impl Device {
         .into();
     }
 
-    pub fn reading_time(&self) -> Option<String> {
+    pub fn source_label(&self, lang: ResolvedLanguage) -> String {
+        match self.reading_time() {
+            Some(time) if self.poll_time => format!("{} · {} {time}", self.source, lang.t("polled_at")),
+            Some(time) => format!("{} · {time}", self.source),
+            None => self.source.clone(),
+        }
+    }
+
+    fn reading_time(&self) -> Option<String> {
         let timestamp = i64::try_from(self.updated_at?).ok()?;
         let datetime = DateTime::from_timestamp(timestamp, 0)?.with_timezone(&Local);
         Some(datetime.format("%d.%m.%Y %H:%M:%S").to_string())

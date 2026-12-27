@@ -41,6 +41,24 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    // Retain the original CLI keys when exactly one device represents that model.
+    fn keep_cli_ids(&mut self) {
+        let builtins = self.devices.iter().take_while(|d| !d.id.starts_with("auto-")).count();
+        for index in 0..builtins {
+            let placeholder = &self.devices[index];
+            if placeholder.state != State::Missing {
+                continue;
+            }
+            let mut candidates = self.devices.iter().enumerate()
+                .filter(|(_, row)| row.legacy_id.as_ref() == Some(&placeholder.id));
+            if let Some((found, _)) = candidates.next() && candidates.next().is_none() {
+                let mut row = self.devices.remove(found);
+                row.id.clone_from(&self.devices[index].id);
+                self.devices[index] = row;
+            }
+        }
+    }
+
     pub fn visible_devices<'a>(&'a self, appearance: &'a Appearance) -> impl Iterator<Item = &'a Device> {
         self.devices
             .iter()
@@ -83,6 +101,7 @@ pub enum Command {
     TogglePanel(i32, i32),
     ContextMenu(i32, i32),
     PanelUnavailable,
+    WindowUnavailable,
     Quit,
 }
 
@@ -190,6 +209,32 @@ fn print_help() {
     }
 }
 
+struct Instance(mpsc::Sender<Event>);
+
+#[zbus::interface(name = "io.github.skyarse.BatteryLife")]
+impl Instance {
+    fn open_window(&self) {
+        let _ = self.0.send(Event::Command(Command::OpenWindow));
+    }
+}
+
+fn claim_instance(session: &Connection, tx: mpsc::Sender<Event>, show: bool) -> Result<bool> {
+    const NAME: &str = "io.github.skyarse.BatteryLife";
+    const PATH: &str = "/io/github/skyarse/BatteryLife";
+    session.object_server().at(PATH, Instance(tx))?;
+    match session.request_name_with_flags(NAME, zbus::fdo::RequestNameFlags::DoNotQueue.into()) {
+        Ok(zbus::fdo::RequestNameReply::PrimaryOwner) => Ok(true),
+        Err(zbus::Error::NameTaken) | Ok(zbus::fdo::RequestNameReply::Exists) => {
+            if show {
+                session.call_method(Some(NAME), PATH, Some(NAME), "OpenWindow", &())?;
+            }
+            Ok(false)
+        }
+        Ok(_) => anyhow::bail!("Could not claim the Battery Life D-Bus name"),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -211,9 +256,12 @@ fn run() -> Result<()> {
         );
     }
     if args.iter().any(|a| a == "--once" || a == "--diagnose") {
-        let snapshot = scan();
+        let mut snapshot = scan();
+        snapshot.keep_cli_ids();
         let output = if args.iter().any(|a| a == "--diagnose") {
-            serde_json::json!({"snapshot": snapshot, "hardware": hardware::inventory()})
+            let mut diagnostic = serde_json::json!({"snapshot": snapshot, "hardware": hardware::inventory()});
+            system::redact_addresses(&mut diagnostic);
+            diagnostic
         } else {
             serde_json::to_value(snapshot)?
         };
@@ -227,26 +275,25 @@ fn run() -> Result<()> {
     let instance = Builder::session()
         .and_then(|builder| builder.method_timeout(Duration::from_secs(3)).build())
         .context("Could not connect to the session D-Bus")?;
-    instance
-        .request_name("io.github.skyarse.BatteryLife")
-        .context("Battery Life is already running or its D-Bus name is unavailable")?;
-
     let (tx, rx) = mpsc::channel();
-    let initial = Snapshot {
+    let show_window = args.iter().any(|a| a == "--window");
+    if !claim_instance(&instance, tx.clone(), show_window)? {
+        return Ok(());
+    }
+    let mut initial = Snapshot {
         version: env!("CARGO_PKG_VERSION"),
         checked_at: model::now(),
         devices: model::expected(),
         warnings: vec![],
     };
-    let appearance = Appearance::load();
-    let system_theme = theme::detect_system_theme(Some(&instance));
-    let resolved_theme = appearance.theme.resolve(system_theme);
-    let show_window = args.iter().any(|a| a == "--window");
+    let mut settings_path = history::state_path().map(|p| p.with_file_name("tray-icon.json"));
+    let appearance = history::load_protected(&mut settings_path, Appearance::load, &mut initial.warnings);
+    let themes = theme::resolve_themes(appearance.theme, &instance);
     let shared = Arc::new(Mutex::new(ui::WindowState {
         snapshot: initial.clone(),
         appearance: appearance.clone(),
         analytics: BTreeMap::new(),
-        theme: resolved_theme,
+        theme: themes.0,
     }));
     let has_window = match slint::BackendSelector::new().select() {
         Ok(()) => true,
@@ -269,15 +316,14 @@ fn run() -> Result<()> {
     )
     .context("Could not create KDE system tray icon")?;
     if !has_window {
-        monitor(handle, rx, instance, |_| {});
-        return Ok(());
+        return monitor(handle, rx, instance, settings_path, themes, false, |_| {});
     }
 
     if show_window {
         ui::show(&shared, tx.clone())?;
     }
     std::thread::spawn(move || {
-        monitor(handle, rx, instance, |event| {
+        let result = monitor(handle, rx, instance, settings_path, themes, true, |event| {
             let show = matches!(event, WindowEvent::Show);
             if let WindowEvent::Update(snapshot, appearance, analytics, resolved) = event
                 && let Ok(mut current) = shared.lock()
@@ -291,7 +337,8 @@ fn run() -> Result<()> {
             let tx = tx.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if show {
-                    if let Err(error) = ui::show(&shared_update, tx) {
+                    if let Err(error) = ui::show(&shared_update, tx.clone()) {
+                        let _ = tx.send(Event::Command(Command::WindowUnavailable));
                         eprintln!("Battery Life: could not open window: {error}");
                     }
                 } else {
@@ -299,6 +346,9 @@ fn run() -> Result<()> {
                 }
             });
         });
+        if let Err(error) = result {
+            eprintln!("Battery Life: {error:#}");
+        }
         let _ = slint::invoke_from_event_loop(|| {
             let _ = slint::quit_event_loop();
         });
@@ -326,37 +376,25 @@ fn monitor(
     handle: Handle,
     rx: mpsc::Receiver<Event>,
     session: Connection,
+    settings_path: Option<std::path::PathBuf>,
+    (mut resolved_theme, mut resolved_panel_theme): (ResolvedTheme, ResolvedTheme),
+    mut has_window: bool,
     window_event: impl Fn(WindowEvent<'_>),
-) {
+) -> Result<()> {
     let Some((sender, mut appearance, mut snapshot)) =
         handle.read(|tray| (tray.tx.clone(), tray.appearance.clone(), tray.snapshot.clone()))
     else {
-        return;
+        return Ok(());
     };
     let panel = panel::Panel::start(sender.clone());
     let scan_tx = spawn_scanner(sender.clone());
     system::spawn_watcher(sender);
-    let history_path = history::state_path();
-    let mut history = history_path
-        .as_deref()
-        .map(DeviceHistory::load)
-        .transpose()
-        .unwrap_or_else(|error| {
-            eprintln!("Battery Life: could not read battery history: {error:#}");
-            None
-        })
-        .unwrap_or_default();
+    let mut warnings = snapshot.warnings.clone();
+    let mut history_path = history::state_path();
+    let mut history = history::load_protected(&mut history_path, DeviceHistory::load, &mut warnings);
     let mut history_dirty = false;
-    let samples_path = history::samples_path();
-    let mut samples = samples_path
-        .as_deref()
-        .map(SampleHistory::load)
-        .transpose()
-        .unwrap_or_else(|error| {
-            eprintln!("Battery Life: could not read charge samples: {error:#}");
-            None
-        })
-        .unwrap_or_default();
+    let mut samples_path = history::samples_path();
+    let mut samples = history::load_protected(&mut samples_path, SampleHistory::load, &mut warnings);
     let mut samples_dirty = false;
     let mut analytics_map: BTreeMap<String, DeviceAnalytics> = BTreeMap::new();
     let mut alerts = LowBatteryAlerts::default();
@@ -364,11 +402,6 @@ fn monitor(
         eprintln!("Battery Life: could not refresh autostart entry: {error:#}");
     }
     let mut autostart_enabled = autostart::is_enabled();
-    let mut system_theme = theme::detect_system_theme(Some(&session));
-    let mut panel_system_theme = theme::detect_panel_theme(Some(&session));
-    let mut resolved_theme = appearance.theme.resolve(system_theme);
-    let mut resolved_panel_theme = appearance.theme.resolve(panel_system_theme);
-
     // Populate localized UI strings and settings before the first hardware scan completes.
     panel.send(panel::Message::Update(
         snapshot.clone(),
@@ -387,8 +420,15 @@ fn monitor(
                 let _ = scan_tx.send(());
                 next_scan = Instant::now() + appearance.poll_interval();
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Ok(Event::Snapshot(mut next_snapshot)) => {
+                next_snapshot.warnings.extend_from_slice(&warnings);
+                let migrated = history::migrate_ids(&next_snapshot.devices, &mut history, &mut samples, &mut appearance);
+                history_dirty |= migrated.devices;
+                samples_dirty |= migrated.samples;
+                if migrated.settings && let Err(error) = appearance.save(settings_path.as_deref()) {
+                    next_snapshot.warnings.push(format!("Could not save settings: {error:#}"));
+                }
                 history_dirty |= history.update(&mut next_snapshot.devices);
                 if let Some(path) = history_path.as_deref().filter(|_| history_dirty) {
                     match history.save(path) {
@@ -426,10 +466,7 @@ fn monitor(
                     })
                     .collect();
                 alerts.update(&next_snapshot.devices, &session, &appearance);
-                system_theme = theme::detect_system_theme(Some(&session));
-                panel_system_theme = theme::detect_panel_theme(Some(&session));
-                resolved_theme = appearance.theme.resolve(system_theme);
-                resolved_panel_theme = appearance.theme.resolve(panel_system_theme);
+                (resolved_theme, resolved_panel_theme) = theme::resolve_themes(appearance.theme, &session);
                 snapshot = next_snapshot;
                 window_event(WindowEvent::Update(&snapshot, &appearance, &analytics_map, resolved_theme));
                 panel.send(panel::Message::Update(
@@ -442,11 +479,14 @@ fn monitor(
                 if handle
                     .update(|tray| {
                         tray.snapshot = snapshot.clone();
+                        if migrated.settings {
+                            tray.appearance = appearance.clone();
+                        }
                         tray.refresh_tray_level(false);
                     })
                     .is_none()
                 {
-                    return;
+                    return Ok(());
                 }
                 next_scan = Instant::now() + appearance.poll_interval();
             }
@@ -455,8 +495,7 @@ fn monitor(
                     let _ = scan_tx.send(());
                 }
                 Command::OpenWindow => {
-                    system_theme = theme::detect_system_theme(Some(&session));
-                    let next_window_theme = appearance.theme.resolve(system_theme);
+                    let (next_window_theme, _) = theme::resolve_themes(appearance.theme, &session);
                     if next_window_theme != resolved_theme {
                         resolved_theme = next_window_theme;
                         window_event(WindowEvent::Update(&snapshot, &appearance, &analytics_map, resolved_theme));
@@ -468,9 +507,8 @@ fn monitor(
                         eprintln!("Battery Life: failed to send test notification: {error}");
                     }
                 }
-                Command::TogglePanel(x, y) => {
-                    panel_system_theme = theme::detect_panel_theme(Some(&session));
-                    let next_panel_theme = appearance.theme.resolve(panel_system_theme);
+                Command::TogglePanel(x, y) | Command::ContextMenu(x, y) => {
+                    let (_, next_panel_theme) = theme::resolve_themes(appearance.theme, &session);
                     if next_panel_theme != resolved_panel_theme {
                         resolved_panel_theme = next_panel_theme;
                         panel.send(panel::Message::Update(
@@ -481,24 +519,19 @@ fn monitor(
                             autostart_enabled,
                         ));
                     }
-                    panel.send(panel::Message::Toggle(x, y));
+                    panel.send(if matches!(command, Command::TogglePanel(..)) {
+                        panel::Message::Toggle(x, y)
+                    } else {
+                        panel::Message::ContextMenu(x, y)
+                    });
                 }
-                Command::ContextMenu(x, y) => {
-                    panel_system_theme = theme::detect_panel_theme(Some(&session));
-                    let next_panel_theme = appearance.theme.resolve(panel_system_theme);
-                    if next_panel_theme != resolved_panel_theme {
-                        resolved_panel_theme = next_panel_theme;
-                        panel.send(panel::Message::Update(
-                            snapshot.clone(),
-                            appearance.clone(),
-                            analytics_map.clone(),
-                            resolved_panel_theme,
-                            autostart_enabled,
-                        ));
-                    }
-                    panel.send(panel::Message::ContextMenu(x, y));
+                Command::WindowUnavailable => {
+                    has_window = false;
+                    anyhow::ensure!(handle.read(|tray| tray.has_panel) == Some(true),
+                        "Neither the tray panel nor the details window is available");
                 }
                 Command::PanelUnavailable => {
+                    anyhow::ensure!(has_window, "Neither the tray panel nor the details window is available");
                     handle.set_has_panel(false);
                 }
                 Command::SetAutostart(enabled) => match autostart::set_enabled(enabled) {
@@ -553,7 +586,7 @@ fn monitor(
                     prefs_changed |= appearance.hidden_devices.remove(&id);
                     prefs_changed |= appearance.custom_names.remove(&id).is_some();
                     if prefs_changed {
-                        let _ = appearance.save();
+                        let _ = appearance.save(settings_path.as_deref());
                     }
                     if id.starts_with("auto-") {
                         snapshot.devices.retain(|d| d.id != id);
@@ -594,10 +627,7 @@ fn monitor(
                         Command::SetStyle(value) => appearance.style = value,
                         Command::SetTheme(value) => {
                             appearance.theme = value;
-                            system_theme = theme::detect_system_theme(Some(&session));
-                            panel_system_theme = theme::detect_panel_theme(Some(&session));
-                            resolved_theme = appearance.theme.resolve(system_theme);
-                            resolved_panel_theme = appearance.theme.resolve(panel_system_theme);
+                            (resolved_theme, resolved_panel_theme) = theme::resolve_themes(value, &session);
                         }
                         Command::SetLanguage(value) => appearance.language = value,
                         Command::SetThreshold(value) => {
@@ -642,13 +672,43 @@ fn monitor(
                         resolved_panel_theme,
                         autostart_enabled,
                     ));
-                    if let Err(error) = appearance.save() {
+                    if let Err(error) = appearance.save(settings_path.as_deref()) {
                         eprintln!("Battery Life: could not save settings: {error:#}");
                     }
                     window_event(WindowEvent::Update(&snapshot, &appearance, &analytics_map, resolved_theme));
                 }
-                Command::Quit => return,
+                Command::Quit => return Ok(()),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_keeps_single_model_compatibility_and_separates_multiple_devices() {
+        let mut snapshot = Snapshot {
+            version: "test",
+            checked_at: 0,
+            devices: model::expected(),
+            warnings: vec![],
+        };
+        let mut pad = Device::new("auto-bluetooth-a", "8BitDo Pro 2", "");
+        pad.legacy_id = Some("8bitdo".into());
+        pad.reading(Some(95), None, None, false, "BlueZ");
+        snapshot.devices.push(pad.clone());
+        let mut single = snapshot.clone();
+        single.keep_cli_ids();
+        assert_eq!(single.devices.len(), 5);
+        assert_eq!(single.devices[2].id, "8bitdo");
+        assert_eq!(single.devices[2].percent, Some(95));
+        pad.id = "auto-bluetooth-b".into();
+        pad.percent = Some(10);
+        snapshot.devices.push(pad);
+        snapshot.keep_cli_ids();
+        assert_eq!(snapshot.devices.len(), 7);
+        assert_ne!(snapshot.devices[5].id, snapshot.devices[6].id);
     }
 }

@@ -12,7 +12,12 @@ enum LaunchTarget {
 impl LaunchTarget {
     fn exec_value(&self) -> String {
         match self {
-            Self::Executable(path) => format_exec(path),
+            Self::Executable(path) => {
+                let exec = format_exec(path);
+                // GIO checks the executable before expanding %% in the command line.
+                // Pass the escaped path as an argument so this check sees a literal executable.
+                if exec.contains("%%") { format!("env -- {exec}") } else { exec }
+            }
             Self::Flatpak(app_id) => format!("flatpak run {app_id}"),
         }
     }
@@ -84,10 +89,10 @@ fn entry_enabled(path: &Path) -> bool {
 }
 
 fn format_exec(path: &Path) -> String {
-    let raw = path.to_string_lossy();
+    let raw = path.to_string_lossy().replace('%', "%%");
     let needs_quotes = raw.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '"' | '\'' | '\\' | '>' | '<' | '~' | '|' | '&' | ';' | '$' | '*' | '?' | '#' | '(' | ')' | '`'));
     if !needs_quotes {
-        return raw.into_owned();
+        return raw;
     }
     let mut escaped = String::with_capacity(raw.len() + 2);
     escaped.push('"');
@@ -128,6 +133,14 @@ fn set_enabled_in(dir: &Path, enabled: bool, target: &LaunchTarget) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_keeps_escaped_percent_out_of_the_executable_name() {
+        let exec = |path: &str| LaunchTarget::Executable(path.into()).exec_value();
+        assert_eq!(exec("/Apps%X/app"), "env -- /Apps%%X/app");
+        assert_eq!(exec("/My Apps%f/app"), "env -- \"/My Apps%%f/app\"");
+        assert_eq!(exec("/Apps/app"), "/Apps/app");
+    }
 
     #[test]
     fn enables_disables_and_replaces_legacy_autostart_entry() -> Result<()> {

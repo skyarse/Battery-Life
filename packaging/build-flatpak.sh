@@ -48,7 +48,7 @@ appstreamcli compose --prefix=/ --origin="$app" --components="$app" \
 test -s "$build/app/files/share/app-info/xmls/$app.xml.gz"
 
 "$builder" build-finish --no-inherit-permissions --command=battery-life \
-    --socket=wayland --socket=fallback-x11 --share=ipc \
+    --socket=wayland --share=ipc \
     --device=all \
     --system-talk-name=org.freedesktop.UPower \
     --system-talk-name=org.bluez \

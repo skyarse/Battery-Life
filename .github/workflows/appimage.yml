@@ -53,7 +53,6 @@ jobs:
           set -euo pipefail
           python3 - <<'PYTHON'
           import datetime as dt
-          import json
           import os
           import re
           import subprocess
@@ -79,22 +78,13 @@ jobs:
               if cutoff > now:
                   cutoff -= dt.timedelta(days=7)
               cutoff_iso = cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
-              try:
-                  out = subprocess.check_output(
-                      [
-                          "gh",
-                          "api",
-                          f"repos/{repo}/commits?sha=main&until={cutoff_iso}&per_page=1",
-                          "--jq",
-                          ".[0].sha // empty",
-                      ],
-                      text=True,
-                  ).strip()
-                  if re.fullmatch(r"[0-9a-f]{40}", out):
-                      return out
-              except subprocess.CalledProcessError:
-                  pass
-              return github_sha
+              return subprocess.check_output(
+                  [
+                      "gh", "api", f"repos/{repo}/commits?sha=main&until={cutoff_iso}&per_page=1",
+                      "--jq", ".[0].sha // empty",
+                  ],
+                  text=True,
+              ).strip()
 
           target_sha = resolve_cutoff_sha() if event == "schedule" else github_sha
           assert re.fullmatch(r"[0-9a-f]{40}", target_sha), f"Invalid target SHA: {target_sha}"
@@ -126,7 +116,8 @@ jobs:
 
           if not latest_tag:
               has_build_changes = True
-          elif target_sha == latest_tag_sha:
+          elif target_sha == latest_tag_sha or git("merge-base", latest_tag_sha, target_sha) != latest_tag_sha:
+              # A delayed cutoff can predate an already-published manual release.
               has_build_changes = False
           else:
               changed_files = [
@@ -157,9 +148,7 @@ jobs:
                   release_mode = "manual"
 
           if should_release:
-              if latest_ver is not None and target_sha == latest_tag_sha:
-                  release_ver = latest_ver
-              elif latest_ver is not None:
+              if latest_ver is not None:
                   next_patch = (latest_ver[0], latest_ver[1], latest_ver[2] + 1)
                   release_ver = max(cargo_ver, next_patch)
               else:
@@ -437,6 +426,18 @@ jobs:
               exit 1
             fi
             tag_options=(--verify-tag)
+          fi
+
+          # Planning precedes the release lock. Recheck against fresh tags before making this build latest.
+          latest=$(gh api --paginate "repos/$GH_REPO/tags?per_page=100" --jq '.[].name' |
+            awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/' | sort -V | tail -1)
+          if [[ -n "$latest" && "$latest" != "$RELEASE_TAG" ]]; then
+            newest=$(printf '%s\n' "$latest" "$RELEASE_TAG" | sort -V | tail -1)
+            status=$(gh api "repos/$GH_REPO/compare/$latest...$TARGET_SHA" --jq '.status')
+            if [[ "$newest" != "$RELEASE_TAG" || "$status" != ahead ]]; then
+              echo "Skipping obsolete build $RELEASE_TAG (current tag $latest, comparison $status)."
+              exit 0
+            fi
           fi
 
           notes_options=(--generate-notes)
