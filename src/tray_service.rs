@@ -60,7 +60,8 @@ impl StatusNotifierItem {
 
     fn context_menu(&self, x: i32, y: i32) {
         if let Ok(tray) = self.0.lock() {
-            let _ = tray.tx.send(Event::Command(Command::ContextMenu(x, y)));
+            let command = if tray.has_panel { Command::ContextMenu(x, y) } else { Command::OpenWindow };
+            let _ = tray.tx.send(Event::Command(command));
         }
     }
 
@@ -207,6 +208,23 @@ mod tests {
         item.activate(120, 800);
         assert!(matches!(rx.try_recv(), Ok(Event::Command(Command::TogglePanel(120, 800)))));
         assert_eq!(item.tool_tip().2, "Battery Life");
+        item.0.lock().unwrap().has_panel = false;
+        item.context_menu(120, 800);
+        assert!(matches!(rx.try_recv(), Ok(Event::Command(Command::OpenWindow))));
+    }
+
+    #[test]
+    fn second_instance_forwards_window_request_without_taking_ownership() -> Result<()> {
+        let (_bus, address) = start_test_bus()?;
+        let connect = || zbus::blocking::connection::Builder::address(address.as_str())?.build();
+        let first = connect()?;
+        let second = connect()?;
+        let (tx, rx) = mpsc::channel();
+        assert!(crate::claim_instance(&first, tx, false)?);
+        let (other, _) = mpsc::channel();
+        assert!(!crate::claim_instance(&second, other, true)?);
+        assert!(matches!(rx.recv_timeout(std::time::Duration::from_secs(2))?, Event::Command(Command::OpenWindow)));
+        Ok(())
     }
 
     struct Watcher(mpsc::Sender<String>);

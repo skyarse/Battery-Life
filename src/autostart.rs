@@ -84,10 +84,10 @@ fn entry_enabled(path: &Path) -> bool {
 }
 
 fn format_exec(path: &Path) -> String {
-    let raw = path.to_string_lossy();
+    let raw = path.to_string_lossy().replace('%', "%%");
     let needs_quotes = raw.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '"' | '\'' | '\\' | '>' | '<' | '~' | '|' | '&' | ';' | '$' | '*' | '?' | '#' | '(' | ')' | '`'));
     if !needs_quotes {
-        return raw.into_owned();
+        return raw;
     }
     let mut escaped = String::with_capacity(raw.len() + 2);
     escaped.push('"');
@@ -128,6 +128,12 @@ fn set_enabled_in(dir: &Path, enabled: bool, target: &LaunchTarget) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_escapes_literal_percent_even_without_quotes() {
+        assert_eq!(format_exec(Path::new("/Apps%X/app")), "/Apps%%X/app");
+        assert_eq!(format_exec(Path::new("/My Apps%f/app")), "\"/My Apps%%f/app\"");
+    }
 
     #[test]
     fn enables_disables_and_replaces_legacy_autostart_entry() -> Result<()> {

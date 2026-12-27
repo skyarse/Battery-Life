@@ -50,11 +50,18 @@ sudo install -m 0644 70-battery-life.rules /etc/udev/rules.d/70-battery-life.rul
 sudo udevadm control --reload-rules
 ```
 
-Run Battery Life as your regular user. Use `--diagnose` for headless device and HID diagnostics (serial numbers and Bluetooth MAC addresses are excluded), or `--window` to open the details window at startup.
+Run Battery Life as your regular user. Use `--diagnose` for headless device and HID diagnostics (review device names and error messages for personal identifiers before sharing), or `--window` to open the details window at startup.
 
 ### Updating
 
 AppImages from v0.1.13 onward include `.zsync` GitHub Releases update metadata for AppImage managers such as Gear Lever. Settings and device history are preserved across updates under `$XDG_STATE_HOME/battery-life/` (`~/.local/state/battery-life/`).
+
+### Changes on dev (unreleased)
+
+- A second launch reuses the running instance. Pass `--window` to open its details window. If the tray popup fails, either mouse button opens the details window, including a Quit button.
+- Devices with separate hardware identities now have separate histories. A USB receiver without a serial number may get a new identity when moved to another port. Ambiguous old records stay separate. Back up the state directory before switching between versions.
+- If a JSON file fails to parse, the original is preserved alongside it as `*.json.invalid-N` before replacement. If preservation fails, writes to that file are disabled for the session. To recover, quit Battery Life, restore a known-good file or repair a copy of the preserved JSON, then restart.
+- Diagnostics mask Bluetooth addresses embedded in text. Arbitrary names can still contain personal information or serial numbers.
 
 ## Features
 

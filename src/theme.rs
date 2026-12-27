@@ -22,28 +22,32 @@ pub enum ResolvedTheme {
 
 impl ThemePreference {
     pub const OPTIONS: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+}
 
-    pub fn resolve(self, system: ResolvedTheme) -> ResolvedTheme {
-        match self {
-            Self::System => system,
-            Self::Light => ResolvedTheme::Light,
-            Self::Dark => ResolvedTheme::Dark,
+fn detect_system_theme(session: &Connection) -> ResolvedTheme {
+    portal_color_scheme(session).or_else(kde_color_scheme).unwrap_or(ResolvedTheme::Dark)
+}
+
+pub fn resolve_themes(
+    preference: ThemePreference,
+    session: &Connection,
+) -> (ResolvedTheme, ResolvedTheme) {
+    resolve_with(preference, || detect_system_theme(session), plasma_panel_theme)
+}
+
+fn resolve_with(
+    preference: ThemePreference,
+    window: impl FnOnce() -> ResolvedTheme,
+    panel: impl FnOnce() -> Option<ResolvedTheme>,
+) -> (ResolvedTheme, ResolvedTheme) {
+    match preference {
+        ThemePreference::Light => (ResolvedTheme::Light, ResolvedTheme::Light),
+        ThemePreference::Dark => (ResolvedTheme::Dark, ResolvedTheme::Dark),
+        ThemePreference::System => {
+            let system = window();
+            (system, panel().unwrap_or(system))
         }
     }
-}
-
-pub fn detect_system_theme(session: Option<&Connection>) -> ResolvedTheme {
-    if let Some(theme) = session.and_then(portal_color_scheme) {
-        return theme;
-    }
-    kde_color_scheme().unwrap_or(ResolvedTheme::Dark)
-}
-
-pub fn detect_panel_theme(session: Option<&Connection>) -> ResolvedTheme {
-    if let Some(theme) = plasma_panel_theme() {
-        return theme;
-    }
-    detect_system_theme(session)
 }
 
 fn portal_color_scheme(session: &Connection) -> Option<ResolvedTheme> {
@@ -246,6 +250,13 @@ fn parse_kdeglobals_theme(config: &str) -> Option<ResolvedTheme> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_theme_skips_probes_and_default_panel_reuses_window_theme() {
+        let light = ResolvedTheme::Light;
+        assert_eq!(resolve_with(ThemePreference::Light, || panic!(), || panic!()), (light, light));
+        assert_eq!(resolve_with(ThemePreference::System, || light, || None), (light, light));
+    }
 
     #[test]
     fn parses_kdeglobals_window_background_and_scheme_name() {

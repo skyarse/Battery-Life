@@ -1,5 +1,5 @@
 use crate::{
-    history::{RECHARGE_JUMP_THRESHOLD, Sample, infer_last_charged_at},
+    history::{Sample, explicit_charge},
     i18n::ResolvedLanguage,
     model::{Device, State},
 };
@@ -22,7 +22,7 @@ pub struct DeviceAnalytics {
 pub fn analyze(samples: &[Sample], stored_last_charged_at: Option<u64>, device: &Device) -> DeviceAnalytics {
     let last_charged_at = find_last_charged_at(samples, stored_last_charged_at, device);
     let bars = build_sparkline(samples);
-    let eta_secs = estimate_eta(samples, device);
+    let eta_secs = estimate_eta(samples, device, last_charged_at);
     DeviceAnalytics { eta_secs, last_charged_at, bars }
 }
 
@@ -30,7 +30,7 @@ fn find_last_charged_at(samples: &[Sample], stored_last_charged_at: Option<u64>,
     let live = (device.state == State::Ready && device.charging == Some(true))
         .then_some(device.updated_at)
         .flatten();
-    let base = stored_last_charged_at.or_else(|| infer_last_charged_at(samples));
+    let base = stored_last_charged_at.or_else(|| explicit_charge(samples));
     [base, live].into_iter().flatten().max()
 }
 
@@ -52,7 +52,7 @@ fn build_sparkline(samples: &[Sample]) -> Vec<u8> {
         .collect()
 }
 
-fn estimate_eta(samples: &[Sample], device: &Device) -> Option<u64> {
+fn estimate_eta(samples: &[Sample], device: &Device, last_charge: Option<u64>) -> Option<u64> {
     if device.state != State::Ready || device.charging == Some(true) {
         return None;
     }
@@ -61,29 +61,9 @@ fn estimate_eta(samples: &[Sample], device: &Device) -> Option<u64> {
         return None;
     }
 
-    // Locate the start of the current discharge cycle (after the most recent charging or upward jump).
-    let mut cycle_start = 0;
-    let mut prev_percent: Option<u8> = None;
-    for (idx, sample) in samples.iter().enumerate() {
-        if sample.charging == Some(true) {
-            cycle_start = idx + 1;
-            prev_percent = sample.percent;
-            continue;
-        }
-        if let Some(p) = sample.percent {
-            if let Some(prev) = prev_percent
-                && p >= prev.saturating_add(RECHARGE_JUMP_THRESHOLD)
-            {
-                cycle_start = idx;
-            }
-            prev_percent = Some(p);
-        }
-    }
-
     let points: Vec<(u64, u8)> = samples
-        .get(cycle_start..)?
         .iter()
-        .filter(|s| s.charging != Some(true))
+        .filter(|s| s.charging != Some(true) && last_charge.is_none_or(|ts| s.ts >= ts))
         .filter_map(|s| s.percent.map(|p| (s.ts, p.min(100))))
         .collect();
     if points.len() < 2 {

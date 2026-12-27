@@ -81,9 +81,9 @@ impl TrayLevel {
                 return false;
             }
             match d.state {
-                State::Ready | State::Stale => true,
+                State::Ready => true,
                 // Keep recently-sleeping wireless devices in the icon level for a short grace window.
-                State::Offline => d
+                State::Offline | State::Stale => d
                     .updated_at
                     .is_some_and(|ts| now > 0 && now.saturating_sub(ts) <= SLEEP_GRACE_SECS),
                 State::Missing | State::Unavailable | State::PermissionDenied => false,
@@ -187,28 +187,18 @@ enum SavedAppearance {
 }
 
 impl Appearance {
-    pub fn load() -> Self {
-        let Some(path) = crate::history::state_path().map(|p| p.with_file_name("tray-icon.json")) else {
-            return Self::default();
-        };
-        let data = match std::fs::read(&path) {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let data = match fs::read(path) {
             Ok(data) => data,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::default(),
-            Err(error) => {
-                eprintln!("Battery Life: could not read settings: {error}");
-                return Self::default();
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error.into()),
         };
-        let mut loaded = match serde_json::from_slice::<SavedAppearance>(&data) {
-            Ok(SavedAppearance::Current(appearance)) => appearance,
-            Ok(SavedAppearance::OrientationOnly(orientation)) => Self { orientation, ..Self::default() },
-            Err(error) => {
-                eprintln!("Battery Life: invalid settings file, using defaults: {error}");
-                Self::default()
-            }
+        let mut loaded = match serde_json::from_slice::<SavedAppearance>(&data)? {
+            SavedAppearance::Current(appearance) => appearance,
+            SavedAppearance::OrientationOnly(orientation) => Self { orientation, ..Self::default() },
         };
         loaded.sanitize();
-        loaded
+        Ok(loaded)
     }
 
     fn sanitize(&mut self) {
@@ -259,9 +249,9 @@ impl Appearance {
         }
     }
 
-    pub fn save(&self) -> anyhow::Result<()> {
-        if let Some(path) = crate::history::state_path() {
-            crate::history::save_json(&path.with_file_name("tray-icon.json"), self)?;
+    pub fn save(&self, path: Option<&Path>) -> anyhow::Result<()> {
+        if let Some(path) = path {
+            crate::history::save_json(path, self)?;
         }
         Ok(())
     }
@@ -353,7 +343,10 @@ mod tests {
 
         let mut stale_mid = twenty_two.clone();
         stale_mid.state = State::Stale;
-        assert_eq!(TrayLevel::from_devices_with_threshold(&[stale_mid], 15), TrayLevel::Mid);
+        stale_mid.updated_at = Some(10);
+        for (now, expected) in [(910, TrayLevel::Mid), (911, TrayLevel::High)] {
+            assert_eq!(TrayLevel::from_devices_smoothed([&stale_mid], 15, None, now), expected);
+        }
 
         let mut offline_low = twenty_two;
         offline_low.state = State::Offline;

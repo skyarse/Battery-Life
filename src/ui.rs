@@ -46,6 +46,7 @@ slint::slint! {
         usb-access-title: string,
         usb-access-body: string,
         refresh: string,
+        quit: string,
         mute: string,
         unmute: string,
         rename: string,
@@ -75,6 +76,7 @@ slint::slint! {
         in-out property <string> editing-id;
         in-out property <string> editing-text;
         callback refresh();
+        callback quit();
         callback toggle-mute(string);
         callback hide-device(string);
         callback restore-hidden();
@@ -260,6 +262,7 @@ slint::slint! {
             HorizontalLayout {
                 spacing: 8px;
                 Button { horizontal-stretch: 1; text: root.tr.refresh; clicked => { root.refresh(); } }
+                Button { text: root.tr.quit; clicked => { root.quit(); } }
                 if root.hidden-count > 0: Button {
                     horizontal-stretch: 0;
                     text: root.tr.restore-hidden;
@@ -278,6 +281,8 @@ pub fn show(shared: &Arc<Mutex<WindowState>>, tx: mpsc::Sender<Event>) -> anyhow
     DETAILS_WINDOW.with_borrow_mut(|stored| {
         if stored.is_none() {
             let window = DetailsWindow::new()?;
+            let sender = tx.clone();
+            window.on_quit(move || { let _ = sender.send(Event::Command(Command::Quit)); });
             let sender = tx.clone();
             window.on_refresh(move || { let _ = sender.send(Event::Command(Command::Refresh)); });
             let sender = tx.clone();
@@ -333,6 +338,7 @@ fn update(window: &DetailsWindow, shared: &Arc<Mutex<WindowState>>) {
         usb_access_title: lang.t("usb_access_title").into(),
         usb_access_body: lang.t("usb_access_body").into(),
         refresh: lang.t("refresh_readings").into(),
+        quit: lang.t("quit").into(),
         mute: lang.t("mute_device").into(),
         unmute: lang.t("unmute_device").into(),
         rename: lang.t("rename_device").into(),
@@ -368,12 +374,7 @@ fn update(window: &DetailsWindow, shared: &Arc<Mutex<WindowState>>) {
                 value: d.label_at(lang, low_threshold).into(),
                 eta_summary: meta_parts.join(" · ").into(),
                 detail: lang.message(&d.detail).into(),
-                source: if let Some(reading_time) = d.reading_time() {
-                    format!("{} · {reading_time}", d.source)
-                } else {
-                    d.source.clone()
-                }
-                .into(),
+                source: d.source_label(lang).into(),
                 percent: d.percent.unwrap_or_default() as f32,
                 has_percent: d.percent.is_some(),
                 chart_bars: ModelRc::from(Rc::new(VecModel::from(bars))),

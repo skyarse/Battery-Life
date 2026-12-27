@@ -673,10 +673,6 @@ pub fn update(
     let rows = snapshot
         .visible_devices(appearance)
         .map(|device| {
-            let source = match device.reading_time() {
-                Some(time) => format!("{} · {time}", device.source),
-                None => device.source.clone(),
-            };
             let eta = analytics_map
                 .get(&device.id)
                 .and_then(|info| info.eta_secs)
@@ -688,7 +684,7 @@ pub fn update(
                 value: device.label_at(lang, low_threshold).into(),
                 eta: eta.into(),
                 detail: lang.message(&device.detail).into(),
-                source: source.into(),
+                source: device.source_label(lang).into(),
                 muted: appearance.muted_devices.contains(&device.id),
                 can_forget: device.state == State::Offline,
                 can_hide: device.state != State::Offline,

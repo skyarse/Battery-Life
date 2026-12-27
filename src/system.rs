@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::Result;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::Path,
     sync::mpsc,
@@ -179,42 +179,50 @@ fn bluez(c: &Connection, rows: &mut Vec<Device>) -> Result<()> {
     let manager = Proxy::new(c, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager")?;
     let objects: Objects = manager.call("GetManagedObjects", &())?;
     for interfaces in objects.values() {
-        let Some(device) = interfaces.get("org.bluez.Device1") else { continue; };
-        if boolean(device, "Connected") != Some(true) {
-            continue;
-        }
-        let name = text(device, "Name");
-        let alias = text(device, "Alias");
-        let percent = interfaces
-            .get("org.bluez.Battery1")
-            .and_then(|props| byte(props, "Percentage"))
-            .filter(|p| *p <= 100);
-        if let Some(id) = identify(&format!("{name} {alias}")) {
-            let Some(row) = rows.iter_mut().find(|r| r.id == id) else { continue; };
-            if row.state != State::Ready {
-                row.state = State::Unavailable;
-                row.detail = "Bluetooth is connected, but BlueZ has no battery reading".into();
-            }
-            if let Some(p) = percent {
-                row.reading(Some(p), None, None, id == "logitech", "BlueZ · Bluetooth");
-            }
-        } else if let Some(percent) = percent
-            && let Some(id) = bluetooth_id(&text(device, "Address"))
-        {
-            let name = if alias.trim().is_empty() { name.trim() } else { alias.trim() };
-            let name = if name.is_empty() || bluetooth_id(name).is_some() {
-                "Bluetooth device"
-            } else {
-                name
-            };
-            let row = system_device(rows, &id, name);
-            row.reading(Some(percent), None, None, false, "BlueZ · Bluetooth");
-        }
+        apply_bluez(rows, interfaces);
     }
     Ok(())
 }
 
-fn upower(c: &Connection, rows: &mut Vec<Device>, sysfs_entries: &HashMap<String, String>) -> Result<()> {
+fn apply_bluez(rows: &mut Vec<Device>, interfaces: &HashMap<String, Properties>) {
+    let Some(device) = interfaces.get("org.bluez.Device1") else { return; };
+    if boolean(device, "Connected") != Some(true) {
+        return;
+    }
+    let Some(id) = bluetooth_id(&text(device, "Address")) else { return; };
+    let name = text(device, "Name");
+    let alias = text(device, "Alias");
+    let known = identify(&format!("{name} {alias}"));
+    let percent = interfaces.get("org.bluez.Battery1")
+        .and_then(|props| byte(props, "Percentage"))
+        .filter(|p| *p <= 100);
+    if percent.is_none() && known.is_none() {
+        return;
+    }
+    let label = if alias.trim().is_empty() { name.trim() } else { alias.trim() };
+    let row = system_device(rows, &id, public_name(label, "Bluetooth device"));
+    if let Some(key) = known {
+        row.legacy_id = Some(key.into());
+    }
+    if let Some(p) = percent {
+        row.reading(Some(p), None, row.charging, known == Some("logitech"), "BlueZ · Bluetooth");
+    } else if row.state != State::Ready {
+        row.state = State::Unavailable;
+        row.detail = "Bluetooth is connected, but BlueZ has no battery reading".into();
+    }
+}
+
+fn public_name<'a>(name: &'a str, fallback: &'a str) -> &'a str {
+    if name.is_empty() || bluetooth_id(name).is_some() { fallback } else { name }
+}
+
+#[derive(Default)]
+struct PowerSupplies {
+    ids: HashMap<String, String>,
+    offline: HashSet<String>,
+}
+
+fn upower(c: &Connection, rows: &mut Vec<Device>, sysfs_entries: &PowerSupplies) -> Result<()> {
     let root = Proxy::new(c, "org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower")?;
     let paths: Vec<OwnedObjectPath> = root.call("EnumerateDevices", &())?;
     for path in paths {
@@ -223,71 +231,73 @@ fn upower(c: &Connection, rows: &mut Vec<Device>, sysfs_entries: &HashMap<String
             // A device can disappear between enumeration and GetAll.
             continue;
         };
-        if boolean(&props, "IsPresent") == Some(false) {
-            continue;
-        }
-        let name = format!("{} {}", text(&props, "Vendor"), text(&props, "Model"));
-        let name = name.trim();
-        let known_id = identify(name);
-        let level_code = uint(&props, "BatteryLevel").unwrap_or(0);
-        let coarse = match level_code {
-            3 => Some("Low"),
-            4 => Some("Critical"),
-            6 => Some("Medium"),
-            7 => Some("High"),
-            8 => Some("Full"),
-            _ => None,
-        };
-        let percent = (level_code == 1)
-            .then(|| props.get("Percentage").and_then(|v| f64::try_from(v).ok()))
-            .flatten()
-            .filter(|p| (0.0..=100.0).contains(p))
-            .map(|p| p.round() as u8);
-        if percent.is_none() && coarse.is_none() {
-            continue;
-        }
-        let row = if let Some(id) = known_id {
-            let Some(row) = rows.iter_mut().find(|r| r.id == id) else { continue; };
-            // Do not overwrite an existing exact percentage from sysfs/BlueZ with a coarser UPower reading.
-            if row.state == State::Ready && (row.percent.is_some() || percent.is_none()) {
-                continue;
-            }
-            row
-        } else {
-            if boolean(&props, "PowerSupply") != Some(false)
-                || !matches!(uint(&props, "Type"), Some(5 | 6 | 12..=14 | 17..=19 | 21 | 22 | 26 | 28))
-            {
-                continue;
-            }
-            let serial = text(&props, "Serial");
-            let native = text(&props, "NativePath");
-            let native_name = native.rsplit('/').next().unwrap_or_default();
-            let id = resolve_upower_id(native_name, path.as_str(), name, &serial, sysfs_entries);
-            let name = if name.is_empty() || bluetooth_id(name).is_some() {
-                "Wireless device"
-            } else {
-                name
-            };
-            let row = system_device(rows, &id, name);
-            if row.state == State::Ready && (row.percent.is_some() || percent.is_none()) {
-                continue;
-            }
-            row
-        };
-        let charging = match uint(&props, "State") {
-            Some(1) => Some(true),
-            Some(2 | 4) => Some(false),
-            _ => None,
-        };
-        row.reading(
-            percent,
-            coarse.map(str::to_owned),
-            charging,
-            coarse.is_some() || known_id == Some("logitech"),
-            "UPower",
-        );
+        apply_upower(rows, path.as_str(), &props, sysfs_entries);
     }
     Ok(())
+}
+
+fn apply_upower(rows: &mut Vec<Device>, path: &str, props: &Properties, sysfs_entries: &PowerSupplies) {
+    if boolean(props, "IsPresent") == Some(false) || boolean(props, "PowerSupply") == Some(true) {
+        return;
+    }
+    let name = format!("{} {}", text(props, "Vendor"), text(props, "Model"));
+    let name = name.trim();
+    let known = identify(name);
+    if known.is_none() && (boolean(props, "PowerSupply") != Some(false)
+        || !matches!(uint(props, "Type"), Some(5 | 6 | 12..=14 | 17..=19 | 21 | 22 | 26 | 28)))
+    {
+        return;
+    }
+    let native = text(props, "NativePath");
+    let native_name = native.rsplit('/').next().unwrap_or_default();
+    if sysfs_entries.offline.contains(native_name) {
+        return;
+    }
+    let id = resolve_upower_id(native_name, path, name, &text(props, "Serial"), &sysfs_entries.ids);
+    let status = match uint(props, "State") {
+        Some(1) => Some(true),
+        Some(2 | 4) => Some(false),
+        _ => None,
+    };
+    let level_code = uint(props, "BatteryLevel").unwrap_or(0);
+    let coarse = match level_code {
+        3 => Some("Low"),
+        4 => Some("Critical"),
+        6 => Some("Medium"),
+        7 => Some("High"),
+        8 => Some("Full"),
+        _ => None,
+    };
+    let percent = (level_code == 1)
+        .then(|| props.get("Percentage").and_then(|v| f64::try_from(v).ok()))
+        .flatten()
+        .filter(|p| (0.0..=100.0).contains(p))
+        .map(|p| p.round() as u8);
+    if percent.is_none() && coarse.is_none() && !rows.iter().any(|d| d.id == id) {
+        return;
+    }
+    let row = system_device(rows, &id, public_name(name, "Wireless device"));
+    if let Some(key) = known {
+        row.legacy_id = Some(key.into());
+    }
+    if row.state == State::Ready {
+        row.charging = row.charging.or(status);
+        if row.percent.is_some() || percent.is_none() {
+            return;
+        }
+    }
+    if percent.is_none() && coarse.is_none() {
+        return;
+    }
+    row.reading(percent, coarse.map(str::to_owned), row.charging.or(status),
+        coarse.is_some() || known == Some("logitech"), "UPower");
+    if let Some(ts) = props.get("UpdateTime").and_then(|v| u64::try_from(v).ok())
+        && ts > 0 && ts <= row.updated_at.unwrap_or_default()
+    {
+        row.updated_at = Some(ts);
+    } else {
+        row.poll_time = true;
+    }
 }
 
 fn is_generic_name(name: &str) -> bool {
@@ -305,8 +315,8 @@ fn system_device<'a>(rows: &'a mut Vec<Device>, id: &str, name: &str) -> &'a mut
     rows.last_mut().expect("just inserted a device")
 }
 
-fn bluetooth_id(address: &str) -> Option<String> {
-    let mut parts = address.split([':', '_']);
+pub(crate) fn bluetooth_id(address: &str) -> Option<String> {
+    let mut parts = address.split([':', '_', '-']);
     let mut canonical = String::with_capacity(12);
     for _ in 0..6 {
         let part = parts.next()?;
@@ -318,24 +328,39 @@ fn bluetooth_id(address: &str) -> Option<String> {
     parts.next().is_none().then(|| detected_id("bluetooth", &canonical))
 }
 
-fn find_bluetooth_id(text: &str) -> Option<String> {
-    if let Some(id) = bluetooth_id(text) {
-        return Some(id);
+pub(crate) fn find_bluetooth_id(text: &str) -> Option<String> {
+    let offset = address_offset(text, true)?;
+    bluetooth_id(&text[offset..offset + 17])
+}
+
+pub fn redact_addresses(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => fields.values_mut().for_each(redact_addresses),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_addresses),
+        serde_json::Value::String(text) => {
+            while let Some(start) = address_offset(text, false) {
+                text.replace_range(start..start + 17, "[hidden]");
+            }
+        }
+        _ => {}
     }
+}
+
+fn address_offset(text: &str, require_boundary: bool) -> Option<usize> {
     let bytes = text.as_bytes();
     if bytes.len() < 17 {
         return None;
     }
     for start in 0..=bytes.len() - 17 {
-        if start > 0 && bytes[start - 1].is_ascii_hexdigit() {
+        if require_boundary && start > 0 && bytes[start - 1].is_ascii_hexdigit() {
             continue;
         }
-        if start + 17 < bytes.len() && bytes[start + 17].is_ascii_hexdigit() {
+        if require_boundary && start + 17 < bytes.len() && bytes[start + 17].is_ascii_hexdigit() {
             continue;
         }
         let candidate = &bytes[start..start + 17];
         let sep = candidate[2];
-        if !matches!(sep, b':' | b'_') {
+        if !matches!(sep, b':' | b'_' | b'-') {
             continue;
         }
         let valid = candidate.iter().enumerate().all(|(idx, byte)| {
@@ -345,8 +370,8 @@ fn find_bluetooth_id(text: &str) -> Option<String> {
                 byte.is_ascii_hexdigit()
             }
         });
-        if valid && let Ok(slice) = std::str::from_utf8(candidate) {
-            return bluetooth_id(slice);
+        if valid {
+            return Some(start);
         }
     }
     None
@@ -371,9 +396,9 @@ fn resolve_upower_id(
     serial: &str,
     sysfs_entries: &HashMap<String, String>,
 ) -> String {
-    find_bluetooth_id(serial)
+    sysfs_entries.get(native_name).cloned()
+        .or_else(|| find_bluetooth_id(serial))
         .or_else(|| find_bluetooth_id(native_name))
-        .or_else(|| sysfs_entries.get(native_name).cloned())
         .unwrap_or_else(|| {
             let identity = if serial.is_empty() {
                 path.to_owned()
@@ -384,7 +409,7 @@ fn resolve_upower_id(
         })
 }
 
-fn detected_id(source: &str, identity: &str) -> String {
+pub(crate) fn detected_id(source: &str, identity: &str) -> String {
     // FNV-1a keeps the on-disk key stable across upgrades without storing raw addresses.
     let mut hash = 0xcbf29ce484222325_u64;
     for byte in identity.bytes() {
@@ -415,17 +440,22 @@ fn sysfs_reading(capacity: &str, capacity_level: &str) -> (Option<u8>, Option<&'
     (None, level)
 }
 
-fn sysfs(rows: &mut Vec<Device>) -> HashMap<String, String> {
-    let mut seen = HashMap::new();
+fn hidpp_offline(name: &str, path: &Path) -> bool {
+    name.starts_with("hidpp_battery_") && read(path, "online") == "0" && read(path, "status") == "Unknown"
+}
+
+fn sysfs(rows: &mut Vec<Device>) -> PowerSupplies {
+    let mut seen = PowerSupplies::default();
     let Ok(entries) = fs::read_dir("/sys/class/power_supply") else { return seen; };
     for entry in entries.flatten() {
         let p = entry.path();
-        if read(&p, "present") == "0" {
+        let entry_name = entry.file_name().to_string_lossy().into_owned();
+        if read(&p, "present") == "0" || hidpp_offline(&entry_name, &p) {
+            seen.offline.insert(entry_name);
             continue;
         }
         let raw_name = format!("{} {}", read(&p, "manufacturer"), read(&p, "model_name"));
         let trimmed_name = raw_name.trim();
-        let entry_name = entry.file_name().to_string_lossy().into_owned();
         let (percent, level) = sysfs_reading(&read(&p, "capacity"), &read(&p, "capacity_level"));
         if percent.is_none() && level.is_none() {
             continue;
@@ -435,34 +465,23 @@ fn sysfs(rows: &mut Vec<Device>) -> HashMap<String, String> {
             "Discharging" | "Full" => Some(false),
             _ => None,
         };
-        if let Some(id) = identify(trimmed_name) {
-            let Some(row) = rows.iter_mut().find(|r| r.id == id) else { continue; };
-            seen.insert(entry_name, id.to_owned());
-            row.reading(
-                percent,
-                level.map(str::to_owned),
-                charging,
-                level.is_some() || id == "logitech",
-                "Linux power_supply",
-            );
-        } else if read(&p, "scope") == "Device" {
-            let serial = read(&p, "serial_number");
-            let id = resolve_sysfs_id(&entry_name, trimmed_name, &serial);
-            seen.insert(entry_name, id.clone());
-            let name = if trimmed_name.is_empty() || bluetooth_id(trimmed_name).is_some() {
-                "Wireless device"
-            } else {
-                trimmed_name
-            };
-            let row = system_device(rows, &id, name);
-            row.reading(
-                percent,
-                level.map(str::to_owned),
-                charging,
-                level.is_some(),
-                "Linux power_supply",
-            );
+        let known = identify(trimmed_name);
+        if known.is_none() && read(&p, "scope") != "Device" {
+            continue;
         }
+        let serial = read(&p, "serial_number");
+        let receiver = crate::hardware::usb_receiver_key(&p);
+        let id = match (receiver.as_deref(), known) {
+            (Some(key), Some("logitech")) => crate::hardware::slot_id(key, 0xc53f, 1),
+            (Some(key), Some("mchose")) => format!("{key}-mchose"),
+            _ => resolve_sysfs_id(&entry_name, trimmed_name, &serial),
+        };
+        seen.ids.insert(entry_name, id.clone());
+        let row = system_device(rows, &id, public_name(trimmed_name, "Wireless device"));
+        row.receiver = receiver;
+        row.legacy_id = known.map(str::to_owned);
+        row.reading(percent, level.map(str::to_owned), charging, level.is_some() || known == Some("logitech"),
+            "Linux power_supply");
     }
     seen
 }
@@ -470,6 +489,123 @@ fn sysfs(rows: &mut Vec<Device>) -> HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn string(value: &str) -> OwnedValue {
+        OwnedValue::from(zbus::zvariant::Str::from(value.to_owned()))
+    }
+
+    fn bluetooth(name: &str, address: &str, percent: u8) -> HashMap<String, Properties> {
+        HashMap::from([
+            ("org.bluez.Device1".into(), HashMap::from([
+                ("Address".into(), string(address)),
+                ("Name".into(), string(name)),
+                ("Connected".into(), true.into()),
+            ])),
+            ("org.bluez.Battery1".into(), HashMap::from([("Percentage".into(), percent.into())])),
+        ])
+    }
+
+    fn power(address: &str) -> Properties {
+        HashMap::from([
+            ("Model".into(), string("Test Headset")),
+            ("PowerSupply".into(), false.into()),
+            ("Type".into(), 17u32.into()),
+            ("BatteryLevel".into(), 1u32.into()),
+            ("Percentage".into(), 10f64.into()),
+            ("State".into(), 1u32.into()),
+            ("Serial".into(), string(address)),
+        ])
+    }
+
+    #[test]
+    fn separate_controllers_keep_their_own_percent_in_either_order() {
+        let a = bluetooth("8BitDo Ultimate", "02:00:00:00:00:01", 10);
+        let b = bluetooth("8BitDo Pro 2", "02:00:00:00:00:02", 95);
+        for order in [[&a, &b], [&b, &a]] {
+            let mut rows = Vec::new();
+            for entry in order { apply_bluez(&mut rows, entry); }
+            assert_eq!(rows.len(), 2);
+            assert_ne!(rows[0].id, rows[1].id);
+            rows.sort_by_key(|row| row.percent);
+            assert_eq!(rows[0].name, "8BitDo Ultimate");
+            assert_eq!(rows[1].name, "8BitDo Pro 2");
+        }
+    }
+
+    #[test]
+    fn sources_merge_status_only_for_the_same_device() {
+        let address = "02:00:00:00:00:01";
+        let bt = bluetooth("Test Headset", address, 9);
+        let mut rows = Vec::new();
+        apply_bluez(&mut rows, &bt);
+        apply_upower(&mut rows, "/other", &power("02:00:00:00:00:02"), &PowerSupplies::default());
+        assert_eq!(rows[0].charging, None);
+        apply_upower(&mut rows, "/first", &power(address), &PowerSupplies::default());
+        assert_eq!(rows[0].charging, Some(true));
+        assert_eq!(rows[0].percent, Some(9));
+        assert!(!rows[0].is_low_battery_at(25));
+        apply_bluez(&mut rows, &bt);
+        assert_eq!(rows[0].charging, Some(true));
+        let mut unplugged = power(address);
+        unplugged.insert("State".into(), 2u32.into());
+        rows.clear();
+        apply_bluez(&mut rows, &bt);
+        apply_upower(&mut rows, "/first", &unplugged, &PowerSupplies::default());
+        assert!(rows[0].is_low_battery_at(25));
+    }
+
+    #[test]
+    fn upower_repoll_does_not_refresh_a_cached_measurement() {
+        let now = crate::model::now();
+        let mut props = power("02:00:00:00:00:01");
+        let mut history = crate::history::SampleHistory::default();
+        props.insert("UpdateTime".into(), (now - 86400).into());
+        for elapsed in [0, 1860] {
+            let mut rows = Vec::new();
+            apply_upower(&mut rows, "/test", &props, &PowerSupplies::default());
+            assert_eq!(rows[0].updated_at, Some(now - 86400));
+            assert!(!rows[0].poll_time);
+            history.record(&rows, now + elapsed);
+            assert_eq!(history.samples_for(&rows[0].id).len(), 1);
+        }
+        props.insert("UpdateTime".into(), 0u64.into());
+        let mut rows = Vec::new();
+        apply_upower(&mut rows, "/test", &props, &PowerSupplies::default());
+        assert!(rows[0].updated_at.unwrap() >= now);
+        assert!(rows[0].source_label(crate::i18n::ResolvedLanguage::Russian).contains("опрос"));
+    }
+
+    #[test]
+    fn diagnostic_masks_addresses_in_every_string() {
+        let mut value = serde_json::json!({
+            "name": "Наушники 02:00:00:00:00:01 🎵",
+            "hardware": {"summary": ["dev_02_00_00_00_00_01 and 02-00-00-00-00-01"]}
+        });
+        redact_addresses(&mut value);
+        assert_eq!(value["name"], "Наушники [hidden] 🎵");
+        assert_eq!(value["hardware"]["summary"][0], "dev_[hidden] and [hidden]");
+    }
+
+    #[test]
+    fn offline_hidpp_does_not_override_other_driver_semantics() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("hidpp-test-{}", std::process::id()));
+        fs::create_dir(&path)?;
+        fs::write(path.join("status"), "Unknown")?;
+        fs::write(path.join("online"), "0")?;
+        assert!(hidpp_offline("hidpp_battery_0", &path));
+        assert!(!hidpp_offline("BAT0", &path));
+        let mut supplies = PowerSupplies::default();
+        supplies.offline.insert("hidpp_battery_0".into());
+        let mut props = power("mouse-serial");
+        props.insert("NativePath".into(), string("/sys/class/power_supply/hidpp_battery_0"));
+        let mut rows = Vec::new();
+        apply_upower(&mut rows, "/mouse", &props, &supplies);
+        assert!(rows.is_empty());
+        fs::write(path.join("online"), "1")?;
+        assert!(!hidpp_offline("hidpp_battery_0", &path));
+        fs::remove_dir_all(path)?;
+        Ok(())
+    }
 
     #[test]
     fn sysfs_prefers_exact_capacity_over_coarse_capacity_level() {
