@@ -12,7 +12,12 @@ enum LaunchTarget {
 impl LaunchTarget {
     fn exec_value(&self) -> String {
         match self {
-            Self::Executable(path) => format_exec(path),
+            Self::Executable(path) => {
+                let exec = format_exec(path);
+                // GIO checks the executable before expanding %% in the command line.
+                // Pass the escaped path as an argument so this check sees a literal executable.
+                if exec.contains("%%") { format!("env -- {exec}") } else { exec }
+            }
             Self::Flatpak(app_id) => format!("flatpak run {app_id}"),
         }
     }
@@ -130,9 +135,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exec_escapes_literal_percent_even_without_quotes() {
-        assert_eq!(format_exec(Path::new("/Apps%X/app")), "/Apps%%X/app");
-        assert_eq!(format_exec(Path::new("/My Apps%f/app")), "\"/My Apps%%f/app\"");
+    fn exec_keeps_escaped_percent_out_of_the_executable_name() {
+        let exec = |path: &str| LaunchTarget::Executable(path.into()).exec_value();
+        assert_eq!(exec("/Apps%X/app"), "env -- /Apps%%X/app");
+        assert_eq!(exec("/My Apps%f/app"), "env -- \"/My Apps%%f/app\"");
+        assert_eq!(exec("/Apps/app"), "/Apps/app");
     }
 
     #[test]
