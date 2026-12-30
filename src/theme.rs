@@ -3,7 +3,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
 };
-use zbus::{blocking::Connection, zvariant::OwnedValue};
+use zbus::{Connection, OwnedVariant};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,19 +57,18 @@ fn resolve_with(
 }
 
 fn portal_color_scheme(session: &Connection) -> Option<ResolvedTheme> {
-    let reply = session
-        .call_method(
-            Some("org.freedesktop.portal.Desktop"),
-            "/org/freedesktop/portal/desktop",
-            Some("org.freedesktop.portal.Settings"),
-            "Read",
-            &("org.freedesktop.appearance", "color-scheme"),
-        )
-        .ok()?;
-    let outer: OwnedValue = reply.body().deserialize().ok()?;
+    let reply = zbus::block_on(session.call_method(
+        Some("org.freedesktop.portal.Desktop"),
+        "/org/freedesktop/portal/desktop",
+        Some("org.freedesktop.portal.Settings"),
+        "Read",
+        &("org.freedesktop.appearance", "color-scheme"),
+    ))
+    .ok()?;
+    let outer: OwnedVariant = reply.body().deserialize().ok()?;
     let scheme = match &*outer {
-        zbus::zvariant::Value::U32(n) => Some(*n),
-        zbus::zvariant::Value::Value(inner) => u32::try_from(inner.as_ref()).ok(),
+        zbus::Variant::U32(n) => Some(*n),
+        zbus::Variant::Variant(inner) => u32::try_from(inner.as_ref()).ok(),
         _ => None,
     }?;
     match scheme {

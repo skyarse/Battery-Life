@@ -515,6 +515,16 @@ pub fn load_protected<T: Default>(
 }
 
 pub fn save_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
+    write_atomic(path, |writer| {
+        serde_json::to_writer(writer, value)?;
+        Ok(())
+    })
+}
+
+pub(crate) fn write_atomic(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<fs::File>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let dir = path
         .parent()
         .expect("the state file has a parent directory");
@@ -523,7 +533,7 @@ pub fn save_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
     let temporary = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
     let mut writer = BufWriter::new(fs::File::create_new(&temporary)?);
     let result = (|| -> anyhow::Result<()> {
-        serde_json::to_writer(&mut writer, value)?;
+        write(&mut writer)?;
         writer.flush()?;
         writer.get_ref().sync_all()?;
         fs::rename(&temporary, path)?;

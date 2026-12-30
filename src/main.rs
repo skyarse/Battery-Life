@@ -28,7 +28,7 @@ use std::{
 use theme::{ResolvedTheme, ThemePreference};
 use tray_icon::{Appearance, Orientation, Style, TrayLevel};
 use tray_service::{Handle, ToolTip};
-use zbus::blocking::{Connection, connection::Builder};
+use zbus::{Connection, block_on, connection::Builder};
 
 const RULES: &str = include_str!("../packaging/70-battery-life.rules");
 
@@ -242,12 +242,13 @@ impl Instance {
 fn claim_instance(session: &Connection, tx: mpsc::Sender<Event>, show: bool) -> Result<bool> {
     const NAME: &str = "io.github.skyarse.BatteryLife";
     const PATH: &str = "/io/github/skyarse/BatteryLife";
-    session.object_server().at(PATH, Instance(tx))?;
-    match session.request_name_with_flags(NAME, zbus::fdo::RequestNameFlags::DoNotQueue.into()) {
+    block_on(session.object_server().at(PATH, Instance(tx)))?;
+    match block_on(session.request_name_with_flags(NAME, zbus::fdo::RequestNameFlags::DO_NOT_QUEUE))
+    {
         Ok(zbus::fdo::RequestNameReply::PrimaryOwner) => Ok(true),
         Err(zbus::Error::NameTaken) | Ok(zbus::fdo::RequestNameReply::Exists) => {
             if show {
-                session.call_method(Some(NAME), PATH, Some(NAME), "OpenWindow", &())?;
+                block_on(session.call_method(Some(NAME), PATH, Some(NAME), "OpenWindow", &()))?;
             }
             Ok(false)
         }
@@ -294,9 +295,12 @@ fn run() -> Result<()> {
         std::env::var_os("WAYLAND_DISPLAY").is_some(),
         "A Wayland session is required. Use --diagnose for headless diagnostics"
     );
-    let instance = Builder::session()
-        .and_then(|builder| builder.method_timeout(Duration::from_secs(3)).build())
-        .context("Could not connect to the session D-Bus")?;
+    let instance = block_on(
+        Builder::session()
+            .method_timeout(Duration::from_secs(3))
+            .build(),
+    )
+    .context("Could not connect to the session D-Bus")?;
     let (tx, rx) = mpsc::channel();
     let show_window = args.iter().any(|a| a == "--window");
     if !claim_instance(&instance, tx.clone(), show_window)? {
@@ -335,7 +339,7 @@ fn run() -> Result<()> {
             tray_level: None,
             has_panel: true,
         },
-        Builder::session()?.method_timeout(Duration::from_secs(3)),
+        Builder::session().method_timeout(Duration::from_secs(3)),
     )
     .context("Could not create KDE system tray icon")?;
     if !has_window {

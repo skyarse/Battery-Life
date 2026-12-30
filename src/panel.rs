@@ -681,6 +681,8 @@ fn popup_geometry_with_width(
 fn scroll_delta(axis: AxisScroll) -> f32 {
     if axis.absolute != 0.0 {
         -(axis.absolute as f32)
+    } else if axis.value120 != 0 {
+        -(axis.value120 as f32 / 120.0 * 32.0)
     } else {
         -(axis.discrete as f32 * 32.0)
     }
@@ -697,8 +699,9 @@ mod geometry_tests {
         assert_eq!(
             scroll_delta(AxisScroll {
                 absolute: 15.0,
+                value120: 120,
                 discrete: 1,
-                stop: false
+                ..Default::default()
             }),
             -15.0
         );
@@ -706,7 +709,7 @@ mod geometry_tests {
             scroll_delta(AxisScroll {
                 absolute: 0.0,
                 discrete: -1,
-                stop: false
+                ..Default::default()
             }),
             32.0
         );
@@ -714,10 +717,25 @@ mod geometry_tests {
             scroll_delta(AxisScroll {
                 absolute: 0.0,
                 discrete: 0,
-                stop: true
+                stop: true,
+                ..Default::default()
             }),
             0.0
         );
+    }
+
+    #[test]
+    fn high_resolution_wheel_preserves_partial_steps_without_double_counting() {
+        for (value120, expected) in [(60, -16.0), (-120, 32.0)] {
+            assert_eq!(
+                scroll_delta(AxisScroll {
+                    value120,
+                    discrete: 1,
+                    ..Default::default()
+                }),
+                expected
+            );
+        }
     }
 
     #[test]

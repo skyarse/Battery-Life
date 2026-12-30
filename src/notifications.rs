@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use zbus::{blocking::Connection, zvariant::Value};
+use zbus::{Connection, Variant};
 
 const REMINDER_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
@@ -99,19 +99,19 @@ fn send_notification(
     let sound = with_sound.then(sound_path).flatten();
     let desktop_entry = desktop_entry_name();
     let mut hints = HashMap::from([
-        ("desktop-entry", Value::from(desktop_entry.as_str())),
-        ("urgency", Value::from(1u8)),
+        ("desktop-entry", Variant::from(desktop_entry.as_str())),
+        ("urgency", Variant::from(1u8)),
     ]);
     if with_sound {
         if let Some(path) = sound.as_deref().and_then(Path::to_str) {
-            hints.insert("sound-file", Value::from(path));
+            hints.insert("sound-file", Variant::from(path));
         } else {
             eprintln!("Battery Life: bundled notification sound not found");
         }
     } else {
-        hints.insert("suppress-sound", Value::from(true));
+        hints.insert("suppress-sound", Variant::from(true));
     }
-    session.call_method(
+    zbus::block_on(session.call_method(
         Some("org.freedesktop.Notifications"),
         "/org/freedesktop/Notifications",
         Some("org.freedesktop.Notifications"),
@@ -126,7 +126,7 @@ fn send_notification(
             hints,
             -1i32,
         ),
-    )?;
+    ))?;
     Ok(())
 }
 
