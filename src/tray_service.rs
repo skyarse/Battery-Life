@@ -36,7 +36,9 @@ impl Handle {
             update(&mut tray)
         };
         for signal in ["NewIcon", "NewToolTip"] {
-            let _ = self.connection.emit_signal(None::<&str>, PATH, INTERFACE, signal, &());
+            let _ = self
+                .connection
+                .emit_signal(None::<&str>, PATH, INTERFACE, signal, &());
         }
         Some(result)
     }
@@ -60,7 +62,11 @@ impl StatusNotifierItem {
 
     fn context_menu(&self, x: i32, y: i32) {
         if let Ok(tray) = self.0.lock() {
-            let command = if tray.has_panel { Command::ContextMenu(x, y) } else { Command::OpenWindow };
+            let command = if tray.has_panel {
+                Command::ContextMenu(x, y)
+            } else {
+                Command::OpenWindow
+            };
             let _ = tray.tx.send(Event::Command(command));
         }
     }
@@ -104,11 +110,17 @@ impl StatusNotifierItem {
     }
     #[zbus(property)]
     fn icon_theme_path(&self) -> String {
-        self.0.lock().map(|tray| tray.icon_theme_path()).unwrap_or_default()
+        self.0
+            .lock()
+            .map(|tray| tray.icon_theme_path())
+            .unwrap_or_default()
     }
     #[zbus(property)]
     fn icon_name(&self) -> String {
-        self.0.lock().map(|tray| tray.icon_name()).unwrap_or_default()
+        self.0
+            .lock()
+            .map(|tray| tray.icon_name())
+            .unwrap_or_default()
     }
     #[zbus(property)]
     fn icon_pixmap(&self) -> Pixmaps {
@@ -136,7 +148,11 @@ impl StatusNotifierItem {
     }
     #[zbus(property)]
     fn tool_tip(&self) -> Tooltip {
-        let tip = self.0.lock().map(|tray| tray.tool_tip()).unwrap_or_default();
+        let tip = self
+            .0
+            .lock()
+            .map(|tray| tray.tool_tip())
+            .unwrap_or_default();
         (String::new(), Vec::new(), tip.title, tip.description)
     }
 }
@@ -156,9 +172,14 @@ fn register(connection: &Connection) -> std::result::Result<(), zbus::Error> {
     Ok(())
 }
 
-pub fn spawn(tray: BatteryTray, builder: zbus::blocking::connection::Builder<'_>) -> Result<Handle> {
+pub fn spawn(
+    tray: BatteryTray,
+    builder: zbus::blocking::connection::Builder<'_>,
+) -> Result<Handle> {
     let state = Arc::new(Mutex::new(tray));
-    let connection = builder.serve_at(PATH, StatusNotifierItem(state.clone()))?.build()?;
+    let connection = builder
+        .serve_at(PATH, StatusNotifierItem(state.clone()))?
+        .build()?;
     let dbus = zbus::blocking::fdo::DBusProxy::new(&connection)?;
     let changes = dbus.receive_name_owner_changed_with_args(&[(0, WATCHER)])?;
     match register(&connection) {
@@ -194,7 +215,12 @@ mod tests {
     fn right_click_requests_exit_menu_without_advertising_native_menu() {
         let (tx, rx) = mpsc::channel();
         let item = StatusNotifierItem(Arc::new(Mutex::new(BatteryTray {
-            snapshot: Snapshot { version: "test", checked_at: 0, devices: vec![], warnings: vec![] },
+            snapshot: Snapshot {
+                version: "test",
+                checked_at: 0,
+                devices: vec![],
+                warnings: vec![],
+            },
             tx,
             appearance: Appearance::default(),
             icon_theme_path: String::new(),
@@ -204,13 +230,22 @@ mod tests {
         assert_eq!(item.menu().as_str(), "/NO_DBUSMENU");
         assert!(!item.item_is_menu());
         item.context_menu(120, 800);
-        assert!(matches!(rx.try_recv(), Ok(Event::Command(Command::ContextMenu(120, 800)))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::Command(Command::ContextMenu(120, 800)))
+        ));
         item.activate(120, 800);
-        assert!(matches!(rx.try_recv(), Ok(Event::Command(Command::TogglePanel(120, 800)))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::Command(Command::TogglePanel(120, 800)))
+        ));
         assert_eq!(item.tool_tip().2, "Battery Life");
         item.0.lock().unwrap().has_panel = false;
         item.context_menu(120, 800);
-        assert!(matches!(rx.try_recv(), Ok(Event::Command(Command::OpenWindow))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::Command(Command::OpenWindow))
+        ));
     }
 
     #[test]
@@ -223,7 +258,10 @@ mod tests {
         assert!(crate::claim_instance(&first, tx, false)?);
         let (other, _) = mpsc::channel();
         assert!(!crate::claim_instance(&second, other, true)?);
-        assert!(matches!(rx.recv_timeout(std::time::Duration::from_secs(2))?, Event::Command(Command::OpenWindow)));
+        assert!(matches!(
+            rx.recv_timeout(std::time::Duration::from_secs(2))?,
+            Event::Command(Command::OpenWindow)
+        ));
         Ok(())
     }
 
@@ -276,7 +314,12 @@ mod tests {
             .build()?;
         let handle = spawn(
             BatteryTray {
-                snapshot: Snapshot { version: "test", checked_at: 0, devices: vec![], warnings: vec![] },
+                snapshot: Snapshot {
+                    version: "test",
+                    checked_at: 0,
+                    devices: vec![],
+                    warnings: vec![],
+                },
                 tx,
                 appearance: Appearance::default(),
                 icon_theme_path: String::new(),
@@ -285,9 +328,19 @@ mod tests {
             },
             zbus::blocking::connection::Builder::address(address.as_str())?,
         )?;
-        assert_eq!(registrations.recv_timeout(std::time::Duration::from_secs(1))?, PATH);
-        let proxy = Proxy::new(&client, handle.connection.unique_name().unwrap().as_str(), PATH, INTERFACE)?;
-        handle.update(|tray| tray.icon_theme_path = "/test/icons".into()).unwrap();
+        assert_eq!(
+            registrations.recv_timeout(std::time::Duration::from_secs(1))?,
+            PATH
+        );
+        let proxy = Proxy::new(
+            &client,
+            handle.connection.unique_name().unwrap().as_str(),
+            PATH,
+            INTERFACE,
+        )?;
+        handle
+            .update(|tray| tray.icon_theme_path = "/test/icons".into())
+            .unwrap();
         let icon_path: String = proxy.get_property("IconThemePath")?;
         assert_eq!(icon_path, "/test/icons");
         let menu: zbus::zvariant::OwnedObjectPath = proxy.get_property("Menu")?;
@@ -313,7 +366,12 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let _handle = spawn(
             BatteryTray {
-                snapshot: Snapshot { version: "test", checked_at: 0, devices: vec![], warnings: vec![] },
+                snapshot: Snapshot {
+                    version: "test",
+                    checked_at: 0,
+                    devices: vec![],
+                    warnings: vec![],
+                },
                 tx,
                 appearance: Appearance::default(),
                 icon_theme_path: String::new(),
@@ -328,7 +386,10 @@ mod tests {
             .name(WATCHER)?
             .serve_at("/StatusNotifierWatcher", Watcher(registered))?
             .build()?;
-        assert_eq!(registrations.recv_timeout(std::time::Duration::from_secs(2))?, PATH);
+        assert_eq!(
+            registrations.recv_timeout(std::time::Duration::from_secs(2))?,
+            PATH
+        );
         Ok(())
     }
 }

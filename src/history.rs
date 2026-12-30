@@ -1,4 +1,7 @@
-use crate::{i18n::normalize_level, model::{Device, State}};
+use crate::{
+    i18n::normalize_level,
+    model::{Device, State},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
@@ -61,10 +64,11 @@ impl SavedReading {
 
     fn apply_to(&self, device: &mut Device) {
         device.percent = self.percent;
-        device.level = self
-            .level
-            .as_deref()
-            .map(|lvl| normalize_level(lvl).map(str::to_owned).unwrap_or_else(|| lvl.to_owned()));
+        device.level = self.level.as_deref().map(|lvl| {
+            normalize_level(lvl)
+                .map(str::to_owned)
+                .unwrap_or_else(|| lvl.to_owned())
+        });
         device.approximate = self.approximate;
         device.source.clone_from(&self.source);
         device.updated_at = Some(self.updated_at);
@@ -150,24 +154,32 @@ fn charge_event(samples: &[Sample]) -> Option<u64> {
     if let Some(ts) = explicit_charge(&samples[samples.len().saturating_sub(2)..]) {
         return Some(ts);
     }
-    let [.., baseline, previous, last] = samples else { return None; };
-    (last.ts > previous.ts && rose(baseline, previous) && rose(baseline, last)).then_some(previous.ts)
+    let [.., baseline, previous, last] = samples else {
+        return None;
+    };
+    (last.ts > previous.ts && rose(baseline, previous) && rose(baseline, last))
+        .then_some(previous.ts)
 }
 
 fn infer_last_charged_at(samples: &[Sample]) -> Option<u64> {
-    (1..=samples.len()).rev().find_map(|end| charge_event(&samples[..end]))
+    (1..=samples.len())
+        .rev()
+        .find_map(|end| charge_event(&samples[..end]))
 }
 
 fn compact_older_than(samples: &mut Vec<Sample>, cutoff: u64, bucket_secs: u64) -> bool {
     // Preserve the oldest point and the raw tail needed for charge confirmation.
     let before = samples.len();
-    let split = samples.partition_point(|sample| sample.ts < cutoff).min(before.saturating_sub(3));
+    let split = samples
+        .partition_point(|sample| sample.ts < cutoff)
+        .min(before.saturating_sub(3));
     if split < 3 {
         return false;
     }
     let mut write = 1;
     for read in 1..split {
-        if read + 1 == split || samples[read].ts / bucket_secs != samples[read + 1].ts / bucket_secs {
+        if read + 1 == split || samples[read].ts / bucket_secs != samples[read + 1].ts / bucket_secs
+        {
             samples[write] = samples[read];
             write += 1;
         }
@@ -180,9 +192,17 @@ fn compact_older_than(samples: &mut Vec<Sample>, cutoff: u64, bucket_secs: u64) 
 }
 
 fn compact_samples(samples: &mut Vec<Sample>, now: u64) -> bool {
-    let mut changed = compact_older_than(samples, now.saturating_sub(DETAILED_WINDOW_SECS), COMPACT_BUCKET_SECS);
+    let mut changed = compact_older_than(
+        samples,
+        now.saturating_sub(DETAILED_WINDOW_SECS),
+        COMPACT_BUCKET_SECS,
+    );
     if samples.len() > MAX_SAMPLES_PER_DEVICE {
-        changed |= compact_older_than(samples, now.saturating_sub(EMERGENCY_RECENT_WINDOW_SECS), COMPACT_BUCKET_SECS);
+        changed |= compact_older_than(
+            samples,
+            now.saturating_sub(EMERGENCY_RECENT_WINDOW_SECS),
+            COMPACT_BUCKET_SECS,
+        );
     }
     if samples.len() > MAX_SAMPLES_PER_DEVICE {
         changed |= compact_older_than(samples, now.saturating_add(1), EMERGENCY_INNER_BUCKET_SECS);
@@ -221,7 +241,10 @@ impl SampleHistory {
     }
 
     pub fn samples_for(&self, id: &str) -> &[Sample] {
-        self.0.get(id).map(|entry| entry.samples.as_slice()).unwrap_or(&[])
+        self.0
+            .get(id)
+            .map(|entry| entry.samples.as_slice())
+            .unwrap_or(&[])
     }
 
     pub fn last_charged_at(&self, id: &str) -> Option<u64> {
@@ -273,7 +296,11 @@ impl SampleHistory {
                     charging: device.charging,
                 });
                 if let Some(charged) = charge_event(&entry.samples) {
-                    entry.last_charged_at = Some(entry.last_charged_at.map_or(charged, |old| old.max(charged)));
+                    entry.last_charged_at = Some(
+                        entry
+                            .last_charged_at
+                            .map_or(charged, |old| old.max(charged)),
+                    );
                 }
                 compact_samples(&mut entry.samples, now);
                 changed = true;
@@ -319,9 +346,14 @@ impl DeviceHistory {
                 added_auto = true;
             }
         }
-        if added_auto && let Some(auto_start) = devices.iter().position(|d| d.id.starts_with("auto-")) {
-            devices[auto_start..]
-                .sort_by(|left, right| left.name.cmp(&right.name).then_with(|| left.id.cmp(&right.id)));
+        if added_auto
+            && let Some(auto_start) = devices.iter().position(|d| d.id.starts_with("auto-"))
+        {
+            devices[auto_start..].sort_by(|left, right| {
+                left.name
+                    .cmp(&right.name)
+                    .then_with(|| left.id.cmp(&right.id))
+            });
         }
         let mut changed = false;
         for device in devices {
@@ -382,7 +414,9 @@ impl DeviceHistory {
 }
 
 fn move_key<T>(map: &mut BTreeMap<String, T>, from: &str, to: &str) -> bool {
-    if !map.contains_key(to) && let Some(value) = map.remove(from) {
+    if !map.contains_key(to)
+        && let Some(value) = map.remove(from)
+    {
         map.insert(to.to_owned(), value);
         return true;
     }
@@ -404,13 +438,19 @@ pub fn migrate_ids(
 ) -> Migration {
     let mut changed = Migration::default();
     for device in devices {
-        let Some(old) = device.legacy_id.as_deref() else { continue; };
+        let Some(old) = device.legacy_id.as_deref() else {
+            continue;
+        };
         let id = &device.id;
         // Never guess which of several candidates owned the old shared history.
-        if device.state == State::Missing || devices.iter().any(|other| {
-            other.id != *id && other.state != State::Missing
-                && (other.legacy_id.as_deref() == Some(old) || other.id == old)
-        }) || (history.0.contains_key(old) && history.0.contains_key(id)) {
+        if device.state == State::Missing
+            || devices.iter().any(|other| {
+                other.id != *id
+                    && other.state != State::Missing
+                    && (other.legacy_id.as_deref() == Some(old) || other.id == old)
+            })
+            || (history.0.contains_key(old) && history.0.contains_key(id))
+        {
             continue;
         }
         let moved = move_key(&mut history.0, old, id);
@@ -435,14 +475,18 @@ pub fn load_protected<T: Default>(
     load: impl FnOnce(&Path) -> anyhow::Result<T>,
     warnings: &mut Vec<String>,
 ) -> T {
-    let Some(file) = path.as_deref() else { return T::default(); };
+    let Some(file) = path.as_deref() else {
+        return T::default();
+    };
     let error = match load(file) {
         Ok(value) => return value,
         Err(error) => error,
     };
     eprintln!("Battery Life: {}: {error:#}", file.display());
     // Our writes replace the inode by rename. Keep the original under a unique name first.
-    if error.downcast_ref::<serde_json::Error>().is_some_and(|e| !e.is_io())
+    if error
+        .downcast_ref::<serde_json::Error>()
+        .is_some_and(|e| !e.is_io())
         && let Ok(original) = fs::symlink_metadata(file)
         && original.is_file()
     {
@@ -452,9 +496,9 @@ pub fn load_protected<T: Default>(
                 Ok(()) => eprintln!("Battery Life: preserved {}", backup.display()),
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                     // A previous launch may have preserved this file without replacing it yet.
-                    if !fs::symlink_metadata(&backup).is_ok_and(|m| {
-                        m.dev() == original.dev() && m.ino() == original.ino()
-                    }) {
+                    if !fs::symlink_metadata(&backup)
+                        .is_ok_and(|m| m.dev() == original.dev() && m.ino() == original.ino())
+                    {
                         continue;
                     }
                 }
@@ -465,12 +509,15 @@ pub fn load_protected<T: Default>(
         }
     }
     *path = None;
-    warnings.push("Could not read a state file. Saving that file is disabled for this session".into());
+    warnings
+        .push("Could not read a state file. Saving that file is disabled for this session".into());
     T::default()
 }
 
 pub fn save_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
-    let dir = path.parent().expect("the state file has a parent directory");
+    let dir = path
+        .parent()
+        .expect("the state file has a parent directory");
     fs::create_dir_all(dir)?;
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temporary = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
@@ -564,7 +611,9 @@ mod tests {
         let dir = env::temp_dir().join(format!(
             "battery-life-history-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
         ));
         fs::create_dir(&dir)?;
         let path = dir.join("battery-life/devices.json");
@@ -581,12 +630,22 @@ mod tests {
         let mut devices = expected();
         assert!(!history.update(&mut devices));
         assert_eq!(devices[0].state, State::Offline);
-        assert_eq!(devices[0].label(ResolvedLanguage::Russian), "отключено · ≈12%");
-        assert_eq!(devices[0].label(ResolvedLanguage::English), "disconnected · ≈12%");
+        assert_eq!(
+            devices[0].label(ResolvedLanguage::Russian),
+            "отключено · ≈12%"
+        );
+        assert_eq!(
+            devices[0].label(ResolvedLanguage::English),
+            "disconnected · ≈12%"
+        );
         assert_eq!(devices[0].updated_at, Some(100));
         assert_eq!(devices[0].charging, None);
         assert!(!devices[0].is_low_battery());
-        assert!(devices[1..].iter().all(|device| device.state == State::Missing));
+        assert!(
+            devices[1..]
+                .iter()
+                .all(|device| device.state == State::Missing)
+        );
         Ok(())
     }
 
@@ -605,12 +664,18 @@ mod tests {
         let mut devices = expected();
         devices[4].state = State::Unavailable;
         assert!(!history.update(&mut devices));
-        assert_eq!(devices[4].label(ResolvedLanguage::Russian), "устарело · ≈60%");
+        assert_eq!(
+            devices[4].label(ResolvedLanguage::Russian),
+            "устарело · ≈60%"
+        );
 
         let mut devices = expected();
         devices[4].state = State::Offline;
         assert!(!history.update(&mut devices));
-        assert_eq!(devices[4].label(ResolvedLanguage::Russian), "отключено · ≈60%");
+        assert_eq!(
+            devices[4].label(ResolvedLanguage::Russian),
+            "отключено · ≈60%"
+        );
 
         devices[4].reading(Some(80), None, Some(false), true, "USB HID");
         assert!(history.update(&mut devices));
@@ -623,7 +688,10 @@ mod tests {
         let mut devices = expected();
         devices[3].state = State::Unavailable;
         assert!(history.update(&mut devices));
-        assert_eq!(devices[3].label(ResolvedLanguage::Russian), "Заряд недоступен");
+        assert_eq!(
+            devices[3].label(ResolvedLanguage::Russian),
+            "Заряд недоступен"
+        );
 
         let mut devices = expected();
         assert!(!history.update(&mut devices));
@@ -646,8 +714,14 @@ mod tests {
         let mut devices = expected();
         history.update(&mut devices);
         assert_eq!(devices[2].level.as_deref(), Some("Medium"));
-        assert_eq!(devices[2].label(ResolvedLanguage::English), "Medium · disconnected");
-        assert_eq!(devices[2].label(ResolvedLanguage::Russian), "Средний · отключено");
+        assert_eq!(
+            devices[2].label(ResolvedLanguage::English),
+            "Medium · disconnected"
+        );
+        assert_eq!(
+            devices[2].label(ResolvedLanguage::Russian),
+            "Средний · отключено"
+        );
     }
 
     #[test]
@@ -668,13 +742,19 @@ mod tests {
 
         // Periodic heartbeat after 30 min records a sample.
         dev.updated_at = Some(t0 + PERIODIC_SAMPLE_INTERVAL_SECS);
-        assert!(samples.record(std::slice::from_ref(&dev), t0 + PERIODIC_SAMPLE_INTERVAL_SECS));
+        assert!(samples.record(
+            std::slice::from_ref(&dev),
+            t0 + PERIODIC_SAMPLE_INTERVAL_SECS
+        ));
         assert_eq!(samples.samples_for("zaopin").len(), 2);
 
         // Immediate percent or charging change records immediately.
         dev.reading(Some(79), None, Some(false), false, "USB HID");
         dev.updated_at = Some(t0 + PERIODIC_SAMPLE_INTERVAL_SECS + 30);
-        assert!(samples.record(std::slice::from_ref(&dev), t0 + PERIODIC_SAMPLE_INTERVAL_SECS + 30));
+        assert!(samples.record(
+            std::slice::from_ref(&dev),
+            t0 + PERIODIC_SAMPLE_INTERVAL_SECS + 30
+        ));
         assert_eq!(samples.samples_for("zaopin").len(), 3);
 
         // Samples older than 30 days are pruned across all devices, including offline ones.
@@ -706,7 +786,9 @@ mod tests {
         let dir = env::temp_dir().join(format!(
             "battery-life-samples-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
         ));
         fs::create_dir(&dir)?;
         let path = dir.join("samples.json");
@@ -727,21 +809,37 @@ mod tests {
             let mut device = Device::new("x", "Mouse", "");
             for i in 0..=8640 {
                 let ts = 1_700_000_000 + i * 300;
-                device.reading(Some(if i % 2 == 0 { 50 } else { 50 + delta }), None, Some(false), true, "HID");
+                device.reading(
+                    Some(if i % 2 == 0 { 50 } else { 50 + delta }),
+                    None,
+                    Some(false),
+                    true,
+                    "HID",
+                );
                 device.updated_at = Some(ts);
                 history.record(std::slice::from_ref(&device), ts);
             }
             let stored = history.samples_for("x");
             assert!(stored.len() <= MAX_SAMPLES_PER_DEVICE);
-            assert_eq!(stored.last().unwrap().ts - stored[0].ts, MAX_SAMPLE_AGE_SECS);
+            assert_eq!(
+                stored.last().unwrap().ts - stored[0].ts,
+                MAX_SAMPLE_AGE_SECS
+            );
             assert_eq!(history.last_charged_at("x"), None);
-            assert_eq!(crate::analytics::analyze(stored, None, &device).last_charged_at, None);
+            assert_eq!(
+                crate::analytics::analyze(stored, None, &device).last_charged_at,
+                None
+            );
         }
     }
 
     #[test]
     fn charge_between_polls_needs_confirmation() {
-        let mut points = [30, 95, 94].map(|p| Sample { ts: 0, percent: Some(p), charging: Some(false) });
+        let mut points = [30, 95, 94].map(|p| Sample {
+            ts: 0,
+            percent: Some(p),
+            charging: Some(false),
+        });
         points[1].ts = 300;
         points[2].ts = 600;
         assert_eq!(infer_last_charged_at(&points[..2]), None);
@@ -749,7 +847,8 @@ mod tests {
     }
 
     #[test]
-    fn month_long_history_compacts_preserves_last_charge_and_handles_noisy_sensors() -> anyhow::Result<()> {
+    fn month_long_history_compacts_preserves_last_charge_and_handles_noisy_sensors()
+    -> anyhow::Result<()> {
         let mut samples = SampleHistory::default();
         let mut dev = Device::new("zaopin", "ZAOPIN Z2 Max", "");
         let t0 = 1_700_000_000_u64;
@@ -773,7 +872,11 @@ mod tests {
 
         let expected_charged_at = t0 + PERIODIC_SAMPLE_INTERVAL_SECS;
         let stored = samples.samples_for("zaopin");
-        assert!(stored.len() <= MAX_SAMPLES_PER_DEVICE, "len={}", stored.len());
+        assert!(
+            stored.len() <= MAX_SAMPLES_PER_DEVICE,
+            "len={}",
+            stored.len()
+        );
         let span = stored.last().unwrap().ts - stored.first().unwrap().ts;
         assert!(span >= 29 * day, "expected ~30d span, got {}d", span / day);
         assert_eq!(samples.last_charged_at("zaopin"), Some(expected_charged_at));
@@ -807,7 +910,11 @@ mod tests {
             samples.record(std::slice::from_ref(&noisy), ts);
         }
         let noisy_stored = samples.samples_for("noisy");
-        assert!(noisy_stored.len() <= MAX_SAMPLES_PER_DEVICE, "noisy len={}", noisy_stored.len());
+        assert!(
+            noisy_stored.len() <= MAX_SAMPLES_PER_DEVICE,
+            "noisy len={}",
+            noisy_stored.len()
+        );
         let noisy_span = noisy_stored.last().unwrap().ts - noisy_stored.first().unwrap().ts;
         assert!(noisy_span >= 29 * day, "noisy span={}d", noisy_span / day);
         assert_eq!(samples.last_charged_at("noisy"), Some(t0));
@@ -816,7 +923,9 @@ mod tests {
         let dir = env::temp_dir().join(format!(
             "battery-life-legacy-samples-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
         ));
         fs::create_dir(&dir)?;
         let path = dir.join("samples.json");
@@ -865,7 +974,11 @@ mod tests {
         zeta_online.updated_at = Some(2_000);
         next.push(zeta_online);
         history.update(&mut next);
-        let auto_names: Vec<&str> = next.iter().filter(|d| d.id.starts_with("auto-")).map(|d| d.name.as_str()).collect();
+        let auto_names: Vec<&str> = next
+            .iter()
+            .filter(|d| d.id.starts_with("auto-"))
+            .map(|d| d.name.as_str())
+            .collect();
         assert_eq!(auto_names, vec!["Alpha Buds", "Zeta Mouse"]);
     }
 }

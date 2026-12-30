@@ -19,14 +19,26 @@ pub struct DeviceAnalytics {
     pub bars: Vec<u8>,
 }
 
-pub fn analyze(samples: &[Sample], stored_last_charged_at: Option<u64>, device: &Device) -> DeviceAnalytics {
+pub fn analyze(
+    samples: &[Sample],
+    stored_last_charged_at: Option<u64>,
+    device: &Device,
+) -> DeviceAnalytics {
     let last_charged_at = find_last_charged_at(samples, stored_last_charged_at, device);
     let bars = build_sparkline(samples);
     let eta_secs = estimate_eta(samples, device, last_charged_at);
-    DeviceAnalytics { eta_secs, last_charged_at, bars }
+    DeviceAnalytics {
+        eta_secs,
+        last_charged_at,
+        bars,
+    }
 }
 
-fn find_last_charged_at(samples: &[Sample], stored_last_charged_at: Option<u64>, device: &Device) -> Option<u64> {
+fn find_last_charged_at(
+    samples: &[Sample],
+    stored_last_charged_at: Option<u64>,
+    device: &Device,
+) -> Option<u64> {
     let live = (device.state == State::Ready && device.charging == Some(true))
         .then_some(device.updated_at)
         .flatten();
@@ -35,7 +47,11 @@ fn find_last_charged_at(samples: &[Sample], stored_last_charged_at: Option<u64>,
 }
 
 fn build_sparkline(samples: &[Sample]) -> Vec<u8> {
-    let values: Vec<u8> = samples.iter().filter_map(|s| s.percent).map(|p| p.min(100)).collect();
+    let values: Vec<u8> = samples
+        .iter()
+        .filter_map(|s| s.percent)
+        .map(|p| p.min(100))
+        .collect();
     if values.len() < 2 {
         return Vec::new();
     }
@@ -150,7 +166,11 @@ mod tests {
     }
 
     fn pt(ts: u64, percent: u8) -> Sample {
-        Sample { ts, percent: Some(percent), charging: Some(false) }
+        Sample {
+            ts,
+            percent: Some(percent),
+            charging: Some(false),
+        }
     }
 
     #[test]
@@ -160,8 +180,14 @@ mod tests {
         let device = ready_device(Some(70), Some(false));
         let info = analyze(&samples, None, &device);
         assert_eq!(info.eta_secs, Some(14 * 3600));
-        assert_eq!(format_eta(info.eta_secs.unwrap(), ResolvedLanguage::English), "~14 h");
-        assert_eq!(format_eta(info.eta_secs.unwrap(), ResolvedLanguage::Russian), "~14 ч");
+        assert_eq!(
+            format_eta(info.eta_secs.unwrap(), ResolvedLanguage::English),
+            "~14 h"
+        );
+        assert_eq!(
+            format_eta(info.eta_secs.unwrap(), ResolvedLanguage::Russian),
+            "~14 ч"
+        );
     }
 
     #[test]
@@ -184,7 +210,11 @@ mod tests {
             pt(0, 80),
             pt(3600, 60),
             pt(7200, 40),
-            Sample { ts: 10_000, percent: Some(90), charging: Some(true) },
+            Sample {
+                ts: 10_000,
+                percent: Some(90),
+                charging: Some(true),
+            },
             pt(11_000, 100),
             pt(12_800, 95),
         ];
@@ -204,15 +234,30 @@ mod tests {
 
     #[test]
     fn noisy_or_flat_values_and_textual_devices_do_not_produce_eta() {
-        let flat = [pt(0, 80), pt(1800, 80), pt(3600, 79), pt(5400, 80), pt(7200, 79)];
-        assert_eq!(analyze(&flat, None, &ready_device(Some(79), Some(false))).eta_secs, None);
+        let flat = [
+            pt(0, 80),
+            pt(1800, 80),
+            pt(3600, 79),
+            pt(5400, 80),
+            pt(7200, 79),
+        ];
+        assert_eq!(
+            analyze(&flat, None, &ready_device(Some(79), Some(false))).eta_secs,
+            None
+        );
 
         // Single drop step is insufficient even if >= 10%.
         let single_step = [pt(0, 90), pt(3600, 80)];
-        assert_eq!(analyze(&single_step, None, &ready_device(Some(80), Some(false))).eta_secs, None);
+        assert_eq!(
+            analyze(&single_step, None, &ready_device(Some(80), Some(false))).eta_secs,
+            None
+        );
 
         // Textual-only device (e.g. 8BitDo) never gets an ETA.
-        assert_eq!(analyze(&[], None, &ready_device(None, Some(false))).eta_secs, None);
+        assert_eq!(
+            analyze(&[], None, &ready_device(None, Some(false))).eta_secs,
+            None
+        );
     }
 
     #[test]
@@ -229,7 +274,13 @@ mod tests {
         assert_eq!(format_eta(3449, ResolvedLanguage::English), "~55 min");
         assert_eq!(format_eta(3450, ResolvedLanguage::English), "~1 h");
         assert_eq!(format_eta(3599, ResolvedLanguage::Russian), "~1 ч");
-        assert_eq!(format_eta(47 * 3600 + 1799, ResolvedLanguage::English), "~47 h");
-        assert_eq!(format_eta(47 * 3600 + 1800, ResolvedLanguage::English), "~2 d");
+        assert_eq!(
+            format_eta(47 * 3600 + 1799, ResolvedLanguage::English),
+            "~47 h"
+        );
+        assert_eq!(
+            format_eta(47 * 3600 + 1800, ResolvedLanguage::English),
+            "~2 d"
+        );
     }
 }

@@ -1,5 +1,8 @@
 use anyhow::{Context, Result};
-use std::{env, fs, path::{Path, PathBuf}};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
 
 const ENTRY_NAME: &str = "battery-life.desktop";
 const LEGACY_ENTRY_NAME: &str = "battery_life.desktop";
@@ -16,7 +19,11 @@ impl LaunchTarget {
                 let exec = format_exec(path);
                 // GIO checks the executable before expanding %% in the command line.
                 // Pass the escaped path as an argument so this check sees a literal executable.
-                if exec.contains("%%") { format!("env -- {exec}") } else { exec }
+                if exec.contains("%%") {
+                    format!("env -- {exec}")
+                } else {
+                    exec
+                }
             }
             Self::Flatpak(app_id) => format!("flatpak run {app_id}"),
         }
@@ -31,7 +38,9 @@ impl LaunchTarget {
 }
 
 pub fn is_enabled() -> bool {
-    let Some(dir) = autostart_dir() else { return false; };
+    let Some(dir) = autostart_dir() else {
+        return false;
+    };
     entry_enabled(&dir.join(ENTRY_NAME)) || entry_enabled(&dir.join(LEGACY_ENTRY_NAME))
 }
 
@@ -41,7 +50,9 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
 }
 
 pub fn sync_if_enabled() -> Result<()> {
-    let Some(dir) = autostart_dir() else { return Ok(()); };
+    let Some(dir) = autostart_dir() else {
+        return Ok(());
+    };
     sync_if_enabled_in(&dir, &launch_target()?)
 }
 
@@ -71,7 +82,10 @@ fn launch_target() -> Result<LaunchTarget> {
     if let Some(app_id) = crate::theme::flatpak_app_id() {
         return Ok(LaunchTarget::Flatpak(app_id));
     }
-    if let Some(appimage) = env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_absolute()) {
+    if let Some(appimage) = env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
         return Ok(LaunchTarget::Executable(appimage));
     }
     env::current_exe()
@@ -80,7 +94,9 @@ fn launch_target() -> Result<LaunchTarget> {
 }
 
 fn entry_enabled(path: &Path) -> bool {
-    let Ok(content) = fs::read_to_string(path) else { return false; };
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
     !content.lines().any(|line| {
         let trimmed = line.trim();
         trimmed.eq_ignore_ascii_case("Hidden=true")
@@ -90,7 +106,29 @@ fn entry_enabled(path: &Path) -> bool {
 
 fn format_exec(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('%', "%%");
-    let needs_quotes = raw.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '"' | '\'' | '\\' | '>' | '<' | '~' | '|' | '&' | ';' | '$' | '*' | '?' | '#' | '(' | ')' | '`'));
+    let needs_quotes = raw.chars().any(|c| {
+        matches!(
+            c,
+            ' ' | '\t'
+                | '\n'
+                | '"'
+                | '\''
+                | '\\'
+                | '>'
+                | '<'
+                | '~'
+                | '|'
+                | '&'
+                | ';'
+                | '$'
+                | '*'
+                | '?'
+                | '#'
+                | '('
+                | ')'
+                | '`'
+        )
+    });
     if !needs_quotes {
         return raw;
     }
@@ -147,14 +185,20 @@ mod tests {
         let dir = env::temp_dir().join(format!(
             "battery-life-autostart-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
         ));
         fs::create_dir_all(&dir)?;
         let legacy = dir.join(LEGACY_ENTRY_NAME);
-        fs::write(&legacy, "[Desktop Entry]\nType=Application\nExec=/old/app\n")?;
+        fs::write(
+            &legacy,
+            "[Desktop Entry]\nType=Application\nExec=/old/app\n",
+        )?;
         assert!(entry_enabled(&legacy));
 
-        let appimage = LaunchTarget::Executable(PathBuf::from("/home/user/My Apps/Battery-Life.AppImage"));
+        let appimage =
+            LaunchTarget::Executable(PathBuf::from("/home/user/My Apps/Battery-Life.AppImage"));
         set_enabled_in(&dir, true, &appimage)?;
         assert!(!legacy.exists());
         let written = fs::read_to_string(dir.join(ENTRY_NAME))?;
@@ -162,13 +206,27 @@ mod tests {
         assert!(written.contains("Icon=battery-life"));
         assert!(entry_enabled(&dir.join(ENTRY_NAME)));
 
-        set_enabled_in(&dir, false, &LaunchTarget::Executable(PathBuf::from("/unused")))?;
+        set_enabled_in(
+            &dir,
+            false,
+            &LaunchTarget::Executable(PathBuf::from("/unused")),
+        )?;
         assert!(!dir.join(ENTRY_NAME).exists());
-        sync_if_enabled_in(&dir, &LaunchTarget::Executable(PathBuf::from("/home/user/New/Battery-Life.AppImage")))?;
+        sync_if_enabled_in(
+            &dir,
+            &LaunchTarget::Executable(PathBuf::from("/home/user/New/Battery-Life.AppImage")),
+        )?;
         assert!(!dir.join(ENTRY_NAME).exists());
 
-        set_enabled_in(&dir, true, &LaunchTarget::Executable(PathBuf::from("/home/user/Old/Battery-Life.AppImage")))?;
-        sync_if_enabled_in(&dir, &LaunchTarget::Executable(PathBuf::from("/home/user/New Path/Battery-Life.AppImage")))?;
+        set_enabled_in(
+            &dir,
+            true,
+            &LaunchTarget::Executable(PathBuf::from("/home/user/Old/Battery-Life.AppImage")),
+        )?;
+        sync_if_enabled_in(
+            &dir,
+            &LaunchTarget::Executable(PathBuf::from("/home/user/New Path/Battery-Life.AppImage")),
+        )?;
         let refreshed = fs::read_to_string(dir.join(ENTRY_NAME))?;
         assert!(refreshed.contains("Exec=\"/home/user/New Path/Battery-Life.AppImage\""));
 

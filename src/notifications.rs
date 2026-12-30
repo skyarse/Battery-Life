@@ -22,7 +22,9 @@ impl LowBatteryAlerts {
     }
 
     pub fn update(&mut self, devices: &[Device], session: &Connection, appearance: &Appearance) {
-        self.check(devices, Instant::now(), appearance, |device| send(session, device, appearance));
+        self.check(devices, Instant::now(), appearance, |device| {
+            send(session, device, appearance)
+        });
     }
 
     fn check(
@@ -52,7 +54,9 @@ impl LowBatteryAlerts {
                     Ok(()) => {
                         self.last_notified.insert(device.id.clone(), now);
                     }
-                    Err(error) => eprintln!("Failed to send notification for {}: {error}", device.name),
+                    Err(error) => {
+                        eprintln!("Failed to send notification for {}: {error}", device.name)
+                    }
                 }
             }
         }
@@ -64,7 +68,12 @@ fn send(session: &Connection, device: &Device, appearance: &Appearance) -> zbus:
     let display_name = appearance.display_name(device, lang);
     let label = device.label_at(lang, appearance.visual_low_threshold());
     let body = format!("{display_name} — {label}");
-    send_notification(session, lang.t("notif_low_summary"), &body, appearance.notification_sound)
+    send_notification(
+        session,
+        lang.t("notif_low_summary"),
+        &body,
+        appearance.notification_sound,
+    )
 }
 
 pub fn send_test(session: &Connection, appearance: &Appearance) -> zbus::Result<()> {
@@ -81,7 +90,12 @@ fn desktop_entry_name() -> String {
     crate::theme::flatpak_app_id().unwrap_or_else(|| "battery-life".into())
 }
 
-fn send_notification(session: &Connection, summary: &str, body: &str, with_sound: bool) -> zbus::Result<()> {
+fn send_notification(
+    session: &Connection,
+    summary: &str,
+    body: &str,
+    with_sound: bool,
+) -> zbus::Result<()> {
     let sound = with_sound.then(sound_path).flatten();
     let desktop_entry = desktop_entry_name();
     let mut hints = HashMap::from([
@@ -150,7 +164,8 @@ mod tests {
 
     #[test]
     fn bundled_notification_sound_is_a_short_pcm_wave() {
-        let bytes = std::fs::read(sound_path().expect("notification sound must be bundled")).unwrap();
+        let bytes =
+            std::fs::read(sound_path().expect("notification sound must be bundled")).unwrap();
         assert_eq!(&bytes[..4], b"RIFF");
         assert_eq!(&bytes[8..16], b"WAVEfmt ");
         assert_eq!(u16::from_le_bytes(bytes[20..22].try_into().unwrap()), 1);
@@ -206,39 +221,64 @@ mod tests {
         let now = Instant::now();
         let mut sent = 0;
 
-        let disabled = Appearance { notification_threshold: 0, ..Appearance::default() };
-        alerts.check(std::slice::from_ref(&device), now, &disabled, |_| { sent += 1; Ok(()) });
+        let disabled = Appearance {
+            notification_threshold: 0,
+            ..Appearance::default()
+        };
+        alerts.check(std::slice::from_ref(&device), now, &disabled, |_| {
+            sent += 1;
+            Ok(())
+        });
         assert_eq!(sent, 0);
 
         let mut muted = Appearance::default();
         muted.muted_devices.insert("mouse".into());
-        alerts.check(std::slice::from_ref(&device), now, &muted, |_| { sent += 1; Ok(()) });
+        alerts.check(std::slice::from_ref(&device), now, &muted, |_| {
+            sent += 1;
+            Ok(())
+        });
         assert_eq!(sent, 0);
 
         let mut hidden = Appearance::default();
         hidden.hidden_devices.insert("mouse".into());
-        alerts.check(std::slice::from_ref(&device), now, &hidden, |_| { sent += 1; Ok(()) });
+        alerts.check(std::slice::from_ref(&device), now, &hidden, |_| {
+            sent += 1;
+            Ok(())
+        });
         assert_eq!(sent, 0);
 
-        let low_threshold = Appearance { notification_threshold: 15, ..Appearance::default() };
-        alerts.check(std::slice::from_ref(&device), now, &low_threshold, |_| { sent += 1; Ok(()) });
+        let low_threshold = Appearance {
+            notification_threshold: 15,
+            ..Appearance::default()
+        };
+        alerts.check(std::slice::from_ref(&device), now, &low_threshold, |_| {
+            sent += 1;
+            Ok(())
+        });
         assert_eq!(sent, 0);
 
-        let custom = Appearance { notification_threshold: 20, ..Appearance::default() };
-        alerts.check(std::slice::from_ref(&device), now, &custom, |_| { sent += 1; Ok(()) });
+        let custom = Appearance {
+            notification_threshold: 20,
+            ..Appearance::default()
+        };
+        alerts.check(std::slice::from_ref(&device), now, &custom, |_| {
+            sent += 1;
+            Ok(())
+        });
         assert_eq!(sent, 1);
     }
 
     #[test]
     fn stage_sound_for_host_copies_wave_file() {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/sounds/low-battery.wav");
-        let cache = std::env::temp_dir().join(format!(
-            "battery-life-sound-stage-{}",
-            std::process::id()
-        ));
+        let cache =
+            std::env::temp_dir().join(format!("battery-life-sound-stage-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache);
         let staged = stage_sound_for_host(&source, &cache).expect("sound file must stage");
-        assert_eq!(std::fs::read(&staged).unwrap(), std::fs::read(&source).unwrap());
+        assert_eq!(
+            std::fs::read(&staged).unwrap(),
+            std::fs::read(&source).unwrap()
+        );
         let _ = std::fs::remove_dir_all(&cache);
     }
 }

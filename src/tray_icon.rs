@@ -73,7 +73,11 @@ impl TrayLevel {
         previous: Option<Self>,
         now: u64,
     ) -> Self {
-        let low_cutoff = if low_threshold > 0 { low_threshold } else { LOW_BATTERY_PERCENT };
+        let low_cutoff = if low_threshold > 0 {
+            low_threshold
+        } else {
+            LOW_BATTERY_PERCENT
+        };
         let mut lowest: Option<u8> = None;
         let mut any_low = false;
         for d in devices.into_iter().filter(|d| {
@@ -113,7 +117,9 @@ impl TrayLevel {
         };
         // Apply upward-only hysteresis so small voltage bounces right on a threshold do not flicker the icon.
         match (previous, raw) {
-            (Some(Self::Low), Self::Mid) if p <= low_cutoff.saturating_add(HYSTERESIS_PERCENT) => Self::Low,
+            (Some(Self::Low), Self::Mid) if p <= low_cutoff.saturating_add(HYSTERESIS_PERCENT) => {
+                Self::Low
+            }
             (Some(Self::Mid), Self::High) if p <= 50 + HYSTERESIS_PERCENT => Self::Mid,
             (Some(Self::High), Self::Full) if p <= 85 + HYSTERESIS_PERCENT => Self::High,
             _ => raw,
@@ -190,12 +196,17 @@ impl Appearance {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let data = match fs::read(path) {
             Ok(data) => data,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
             Err(error) => return Err(error.into()),
         };
         let mut loaded = match serde_json::from_slice::<SavedAppearance>(&data)? {
             SavedAppearance::Current(appearance) => appearance,
-            SavedAppearance::OrientationOnly(orientation) => Self { orientation, ..Self::default() },
+            SavedAppearance::OrientationOnly(orientation) => Self {
+                orientation,
+                ..Self::default()
+            },
         };
         loaded.sanitize();
         Ok(loaded)
@@ -263,7 +274,11 @@ impl Appearance {
             Orientation::Right => "right",
             Orientation::UpsideDown => "inverted",
         };
-        let style = if self.style == Style::Color { "_color" } else { "" };
+        let style = if self.style == Style::Color {
+            "_color"
+        } else {
+            ""
+        };
         let suffix = match level {
             TrayLevel::Low => "_low",
             TrayLevel::Mid => "_mid",
@@ -287,8 +302,12 @@ fn stage_icons_for_host(source_root: &Path, cache_root: &Path) -> Option<PathBuf
         if path.extension().and_then(|ext| ext.to_str()) != Some("svg") || !path.is_file() {
             continue;
         }
-        let Some(name) = path.file_name() else { continue; };
-        let Ok(bytes) = fs::read(&path) else { continue; };
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
         let dest = dest_status.join(name);
         if fs::read(&dest).ok().as_deref() != Some(bytes.as_slice()) {
             fs::write(&dest, &bytes).ok()?;
@@ -299,9 +318,12 @@ fn stage_icons_for_host(source_root: &Path, cache_root: &Path) -> Option<PathBuf
 }
 
 pub fn theme_path() -> String {
-    let installed = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent()?.join("../share/battery-life/icons").canonicalize().ok());
+    let installed = std::env::current_exe().ok().and_then(|exe| {
+        exe.parent()?
+            .join("../share/battery-life/icons")
+            .canonicalize()
+            .ok()
+    });
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/tray-icons");
     let resolved = installed.unwrap_or(source);
     let host_visible = if crate::theme::flatpak_app_id().is_some()
@@ -332,30 +354,48 @@ mod tests {
         charging_low.reading(Some(10), None, Some(true), false, "test");
 
         assert_eq!(TrayLevel::from_devices(&[high.clone()]), TrayLevel::Full);
-        assert_eq!(TrayLevel::from_devices(&[high.clone(), charging_low]), TrayLevel::Full);
+        assert_eq!(
+            TrayLevel::from_devices(&[high.clone(), charging_low]),
+            TrayLevel::Full
+        );
         assert_eq!(TrayLevel::from_devices(&[high, mid]), TrayLevel::Mid);
         assert_eq!(TrayLevel::from_devices(&[]), TrayLevel::High);
 
         let mut twenty_two = Device::new("d", "Mouse", "");
         twenty_two.reading(Some(22), None, Some(false), false, "test");
-        assert_eq!(TrayLevel::from_devices_with_threshold(&[twenty_two.clone()], 25), TrayLevel::Low);
-        assert_eq!(TrayLevel::from_devices_with_threshold(&[twenty_two.clone()], 15), TrayLevel::Mid);
+        assert_eq!(
+            TrayLevel::from_devices_with_threshold(&[twenty_two.clone()], 25),
+            TrayLevel::Low
+        );
+        assert_eq!(
+            TrayLevel::from_devices_with_threshold(&[twenty_two.clone()], 15),
+            TrayLevel::Mid
+        );
 
         let mut stale_mid = twenty_two.clone();
         stale_mid.state = State::Stale;
         stale_mid.updated_at = Some(10);
         for (now, expected) in [(910, TrayLevel::Mid), (911, TrayLevel::High)] {
-            assert_eq!(TrayLevel::from_devices_smoothed([&stale_mid], 15, None, now), expected);
+            assert_eq!(
+                TrayLevel::from_devices_smoothed([&stale_mid], 15, None, now),
+                expected
+            );
         }
 
         let mut offline_low = twenty_two;
         offline_low.state = State::Offline;
-        assert_eq!(TrayLevel::from_devices_with_threshold(&[offline_low], 25), TrayLevel::High);
+        assert_eq!(
+            TrayLevel::from_devices_with_threshold(&[offline_low], 25),
+            TrayLevel::High
+        );
 
         // Textual Low level must still show TrayLevel::Low even when numeric threshold is 10%.
         let mut textual_low = Device::new("pad", "8BitDo Pro 2", "");
         textual_low.reading(None, Some("Low".into()), Some(false), true, "UPower");
-        assert_eq!(TrayLevel::from_devices_with_threshold(&[textual_low], 10), TrayLevel::Low);
+        assert_eq!(
+            TrayLevel::from_devices_with_threshold(&[textual_low], 10),
+            TrayLevel::Low
+        );
     }
 
     #[test]
@@ -369,12 +409,18 @@ mod tests {
         headset.updated_at = Some(now);
 
         // Active at 50% -> Mid (orange).
-        let level = TrayLevel::from_devices_smoothed(&[mouse.clone(), headset.clone()], 25, None, now);
+        let level =
+            TrayLevel::from_devices_smoothed(&[mouse.clone(), headset.clone()], 25, None, now);
         assert_eq!(level, TrayLevel::Mid);
 
         // Mouse falls asleep for 2 minutes (within 15 min grace) -> icon stays Mid instead of flipping to green.
         mouse.state = State::Offline;
-        let sleeping = TrayLevel::from_devices_smoothed(&[mouse.clone(), headset.clone()], 25, Some(level), now);
+        let sleeping = TrayLevel::from_devices_smoothed(
+            &[mouse.clone(), headset.clone()],
+            25,
+            Some(level),
+            now,
+        );
         assert_eq!(sleeping, TrayLevel::Mid);
 
         // After > 15 minutes offline, mouse is ignored and icon switches to High (60% headset).
@@ -390,7 +436,12 @@ mod tests {
         mouse.state = State::Ready;
         mouse.percent = Some(55);
         assert_eq!(
-            TrayLevel::from_devices_smoothed(&[mouse.clone(), headset.clone()], 25, Some(TrayLevel::Mid), now),
+            TrayLevel::from_devices_smoothed(
+                &[mouse.clone(), headset.clone()],
+                25,
+                Some(TrayLevel::Mid),
+                now
+            ),
             TrayLevel::Mid
         );
         mouse.percent = Some(56);
@@ -408,7 +459,10 @@ mod tests {
             ..Appearance::default()
         };
         appearance.sanitize();
-        assert_eq!(appearance.notification_threshold, DEFAULT_NOTIFICATION_THRESHOLD);
+        assert_eq!(
+            appearance.notification_threshold,
+            DEFAULT_NOTIFICATION_THRESHOLD
+        );
         assert_eq!(appearance.poll_interval_secs, DEFAULT_POLL_INTERVAL_SECS);
         assert_eq!(appearance.visual_low_threshold(), 25);
         appearance.notification_threshold = 0;
@@ -416,11 +470,20 @@ mod tests {
         assert_eq!(appearance.poll_interval(), Duration::from_secs(30));
 
         let device = Device::new("auto-bt-1", "Bluetooth device", "");
-        assert_eq!(appearance.display_name(&device, ResolvedLanguage::Russian), "Устройство Bluetooth");
+        assert_eq!(
+            appearance.display_name(&device, ResolvedLanguage::Russian),
+            "Устройство Bluetooth"
+        );
         appearance.set_custom_name(device.id.clone(), "  Рабочие наушники  ");
-        assert_eq!(appearance.display_name(&device, ResolvedLanguage::English), "Рабочие наушники");
+        assert_eq!(
+            appearance.display_name(&device, ResolvedLanguage::English),
+            "Рабочие наушники"
+        );
         appearance.set_custom_name(device.id.clone(), "   ");
-        assert_eq!(appearance.display_name(&device, ResolvedLanguage::English), "Bluetooth device");
+        assert_eq!(
+            appearance.display_name(&device, ResolvedLanguage::English),
+            "Bluetooth device"
+        );
     }
 
     #[test]
@@ -429,10 +492,22 @@ mod tests {
             .join("packaging/tray-icons/hicolor/scalable/status");
         for orientation in Orientation::OPTIONS {
             for style in Style::OPTIONS {
-                let appearance = Appearance { orientation, style, ..Appearance::default() };
-                for level in [TrayLevel::Low, TrayLevel::Mid, TrayLevel::High, TrayLevel::Full] {
+                let appearance = Appearance {
+                    orientation,
+                    style,
+                    ..Appearance::default()
+                };
+                for level in [
+                    TrayLevel::Low,
+                    TrayLevel::Mid,
+                    TrayLevel::High,
+                    TrayLevel::Full,
+                ] {
                     let name = appearance.icon_name(level);
-                    assert!(dir.join(format!("{name}.svg")).is_file(), "missing icon {name}.svg");
+                    assert!(
+                        dir.join(format!("{name}.svg")).is_file(),
+                        "missing icon {name}.svg"
+                    );
                 }
             }
         }
@@ -441,15 +516,15 @@ mod tests {
     #[test]
     fn stage_icons_for_host_copies_status_svgs_to_cache() {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/tray-icons");
-        let cache = std::env::temp_dir().join(format!(
-            "battery-life-icons-stage-{}",
-            std::process::id()
-        ));
+        let cache =
+            std::env::temp_dir().join(format!("battery-life-icons-stage-{}", std::process::id()));
         let _ = fs::remove_dir_all(&cache);
         let staged = stage_icons_for_host(&source, &cache).expect("status icons must stage");
-        assert!(staged
-            .join("hicolor/scalable/status/battery_life_tray_normal-symbolic.svg")
-            .is_file());
+        assert!(
+            staged
+                .join("hicolor/scalable/status/battery_life_tray_normal-symbolic.svg")
+                .is_file()
+        );
         let _ = fs::remove_dir_all(&cache);
     }
 }

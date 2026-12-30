@@ -55,12 +55,16 @@ fn parse_locale(locale: &str) -> ResolvedLanguage {
 
 fn en_catalog() -> &'static BTreeMap<String, String> {
     static EN: OnceLock<BTreeMap<String, String>> = OnceLock::new();
-    EN.get_or_init(|| serde_json::from_str(include_str!("../locales/en.json")).expect("valid en.json"))
+    EN.get_or_init(|| {
+        serde_json::from_str(include_str!("../locales/en.json")).expect("valid en.json")
+    })
 }
 
 fn ru_catalog() -> &'static BTreeMap<String, String> {
     static RU: OnceLock<BTreeMap<String, String>> = OnceLock::new();
-    RU.get_or_init(|| serde_json::from_str(include_str!("../locales/ru.json")).expect("valid ru.json"))
+    RU.get_or_init(|| {
+        serde_json::from_str(include_str!("../locales/ru.json")).expect("valid ru.json")
+    })
 }
 
 impl ResolvedLanguage {
@@ -95,8 +99,12 @@ impl ResolvedLanguage {
     /// Translates only known generic fallback device names; user/hardware device names are never altered.
     pub fn device_name(self, name: &str) -> String {
         match name {
-            "Bluetooth device" | "Устройство Bluetooth" => self.t("generic_bluetooth").to_owned(),
-            "Wireless device" | "Беспроводное устройство" => self.t("generic_wireless").to_owned(),
+            "Bluetooth device" | "Устройство Bluetooth" => {
+                self.t("generic_bluetooth").to_owned()
+            }
+            "Wireless device" | "Беспроводное устройство" => {
+                self.t("generic_wireless").to_owned()
+            }
             _ => name.to_owned(),
         }
     }
@@ -125,16 +133,43 @@ impl ResolvedLanguage {
             return translated.clone();
         }
         // Handle composed detail messages with prefix/suffix or dynamic context.
-        let prefix_en = en.get("detail_last_known_prefix").map(String::as_str).unwrap_or("");
-        if let Some(rest) = text.strip_prefix(prefix_en).filter(|_| !prefix_en.is_empty()) {
-            return format!("{}{}", self.t("detail_last_known_prefix"), self.message(rest));
+        let prefix_en = en
+            .get("detail_last_known_prefix")
+            .map(String::as_str)
+            .unwrap_or("");
+        if let Some(rest) = text
+            .strip_prefix(prefix_en)
+            .filter(|_| !prefix_en.is_empty())
+        {
+            return format!(
+                "{}{}",
+                self.t("detail_last_known_prefix"),
+                self.message(rest)
+            );
         }
-        let suffix_en = en.get("detail_last_known_suffix").map(String::as_str).unwrap_or("");
-        if let Some(base) = text.strip_suffix(suffix_en).filter(|_| !suffix_en.is_empty()) {
-            return format!("{}{}", self.message(base), self.t("detail_last_known_suffix"));
+        let suffix_en = en
+            .get("detail_last_known_suffix")
+            .map(String::as_str)
+            .unwrap_or("");
+        if let Some(base) = text
+            .strip_suffix(suffix_en)
+            .filter(|_| !suffix_en.is_empty())
+        {
+            return format!(
+                "{}{}",
+                self.message(base),
+                self.t("detail_last_known_suffix")
+            );
         }
-        for (warn_key, sep) in [("warn_system_dbus", ": "), ("warn_save_history", ": "), ("warn_save_samples", ": ")] {
-            let prefix = format!("{}{sep}", en.get(warn_key).map(String::as_str).unwrap_or(""));
+        for (warn_key, sep) in [
+            ("warn_system_dbus", ": "),
+            ("warn_save_history", ": "),
+            ("warn_save_samples", ": "),
+        ] {
+            let prefix = format!(
+                "{}{sep}",
+                en.get(warn_key).map(String::as_str).unwrap_or("")
+            );
             if let Some(rest) = text.strip_prefix(&prefix) {
                 return format!("{}{sep}{rest}", self.t(warn_key));
             }
@@ -151,12 +186,18 @@ fn translate_dynamic_protocol_message(lang: ResolvedLanguage, text: &str) -> Opt
         && let Some((percent, tail)) = rest.split_once(", status ")
         && let Some(status) = tail.strip_suffix(')')
     {
-        return Some(lang.t_fmt("detail_mchose_unknown", &[("percent", percent.into()), ("status", status.into())]));
+        return Some(lang.t_fmt(
+            "detail_mchose_unknown",
+            &[("percent", percent.into()), ("status", status.into())],
+        ));
     }
     if let Some(rest) = text.strip_prefix("Incomplete query write: ")
         && let Some((written, expected)) = rest.split_once('/')
     {
-        return Some(lang.t_fmt("detail_incomplete_write", &[("written", written.into()), ("expected", expected.into())]));
+        return Some(lang.t_fmt(
+            "detail_incomplete_write",
+            &[("written", written.into()), ("expected", expected.into())],
+        ));
     }
     if let Some((head, tail)) = text.split_once(": ") {
         let translated_head = head
@@ -208,21 +249,40 @@ mod tests {
     fn translation_catalogs_have_matching_keys_and_placeholders() {
         let en = en_catalog();
         let ru = ru_catalog();
-        assert_eq!(en.keys().collect::<BTreeSet<_>>(), ru.keys().collect::<BTreeSet<_>>());
+        assert_eq!(
+            en.keys().collect::<BTreeSet<_>>(),
+            ru.keys().collect::<BTreeSet<_>>()
+        );
         for (key, en_val) in en {
             let ru_val = &ru[key];
             assert!(!en_val.is_empty(), "empty en value for {key}");
             assert!(!ru_val.is_empty(), "empty ru value for {key}");
-            assert_eq!(placeholders(en_val), placeholders(ru_val), "placeholder mismatch for {key}");
+            assert_eq!(
+                placeholders(en_val),
+                placeholders(ru_val),
+                "placeholder mismatch for {key}"
+            );
         }
     }
 
     #[test]
     fn user_device_names_are_never_mutated_by_translation() {
-        assert_eq!(ResolvedLanguage::English.device_name("Наушники Заряд Низкий"), "Наушники Заряд Низкий");
-        assert_eq!(ResolvedLanguage::Russian.device_name("My Wireless Mouse"), "My Wireless Mouse");
-        assert_eq!(ResolvedLanguage::Russian.device_name("Bluetooth device"), "Устройство Bluetooth");
-        assert_eq!(ResolvedLanguage::English.device_name("Устройство Bluetooth"), "Bluetooth device");
+        assert_eq!(
+            ResolvedLanguage::English.device_name("Наушники Заряд Низкий"),
+            "Наушники Заряд Низкий"
+        );
+        assert_eq!(
+            ResolvedLanguage::Russian.device_name("My Wireless Mouse"),
+            "My Wireless Mouse"
+        );
+        assert_eq!(
+            ResolvedLanguage::Russian.device_name("Bluetooth device"),
+            "Устройство Bluetooth"
+        );
+        assert_eq!(
+            ResolvedLanguage::English.device_name("Устройство Bluetooth"),
+            "Bluetooth device"
+        );
     }
 
     #[test]
@@ -236,11 +296,14 @@ mod tests {
 
     #[test]
     fn saved_preferences_deserialize_all_language_variants() {
-        let legacy: crate::tray_icon::Appearance = serde_json::from_str(r#"{"orientation":"left","style":"color"}"#).unwrap();
+        let legacy: crate::tray_icon::Appearance =
+            serde_json::from_str(r#"{"orientation":"left","style":"color"}"#).unwrap();
         assert_eq!(legacy.language, Language::System);
-        let ru: crate::tray_icon::Appearance = serde_json::from_str(r#"{"language":"russian"}"#).unwrap();
+        let ru: crate::tray_icon::Appearance =
+            serde_json::from_str(r#"{"language":"russian"}"#).unwrap();
         assert_eq!(ru.language, Language::Russian);
-        let en: crate::tray_icon::Appearance = serde_json::from_str(r#"{"language":"english"}"#).unwrap();
+        let en: crate::tray_icon::Appearance =
+            serde_json::from_str(r#"{"language":"english"}"#).unwrap();
         assert_eq!(en.language, Language::English);
     }
 

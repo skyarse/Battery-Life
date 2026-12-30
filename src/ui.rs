@@ -282,9 +282,13 @@ pub fn show(shared: &Arc<Mutex<WindowState>>, tx: mpsc::Sender<Event>) -> anyhow
         if stored.is_none() {
             let window = DetailsWindow::new()?;
             let sender = tx.clone();
-            window.on_quit(move || { let _ = sender.send(Event::Command(Command::Quit)); });
+            window.on_quit(move || {
+                let _ = sender.send(Event::Command(Command::Quit));
+            });
             let sender = tx.clone();
-            window.on_refresh(move || { let _ = sender.send(Event::Command(Command::Refresh)); });
+            window.on_refresh(move || {
+                let _ = sender.send(Event::Command(Command::Refresh));
+            });
             let sender = tx.clone();
             window.on_toggle_mute(move |id| {
                 let _ = sender.send(Event::Command(Command::ToggleMute(id.into())));
@@ -299,12 +303,17 @@ pub fn show(shared: &Arc<Mutex<WindowState>>, tx: mpsc::Sender<Event>) -> anyhow
             });
             let sender = tx.clone();
             window.on_rename_device(move |id, name| {
-                let _ = sender.send(Event::Command(Command::RenameDevice(id.into(), name.into())));
+                let _ = sender.send(Event::Command(Command::RenameDevice(
+                    id.into(),
+                    name.into(),
+                )));
             });
             window.on_forget_device(move |id| {
                 let _ = tx.send(Event::Command(Command::ForgetDevice(id.into())));
             });
-            window.window().on_close_requested(|| slint::CloseRequestResponse::HideWindow);
+            window
+                .window()
+                .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
             *stored = Some(window);
         }
         let window = stored.as_ref().expect("details window was created");
@@ -323,7 +332,9 @@ pub fn update_open_window(shared: &Arc<Mutex<WindowState>>) {
 }
 
 fn update(window: &DetailsWindow, shared: &Arc<Mutex<WindowState>>) {
-    let Ok(state) = shared.lock() else { return; };
+    let Ok(state) = shared.lock() else {
+        return;
+    };
     let lang = state.appearance.language.resolve();
     let low_threshold = state.appearance.visual_low_threshold();
     let hidden_count = state.appearance.hidden_devices.len();
@@ -348,7 +359,9 @@ fn update(window: &DetailsWindow, shared: &Arc<Mutex<WindowState>>) {
         cancel: lang.t("cancel").into(),
         hide: lang.t("hide_device").into(),
         forget: lang.t("forget_device").into(),
-        restore_hidden: lang.t_fmt("restore_hidden", &[("count", hidden_count.to_string())]).into(),
+        restore_hidden: lang
+            .t_fmt("restore_hidden", &[("count", hidden_count.to_string())])
+            .into(),
     });
     let mut has_access_issue = false;
     let rows: Vec<_> = state
@@ -359,9 +372,15 @@ fn update(window: &DetailsWindow, shared: &Arc<Mutex<WindowState>>) {
             let info = state.analytics.get(&d.id);
             let mut meta_parts = Vec::new();
             if let Some(secs) = info.and_then(|i| i.eta_secs) {
-                meta_parts.push(lang.t_fmt("eta_remaining", &[("eta", analytics::format_eta(secs, lang))]));
+                meta_parts.push(lang.t_fmt(
+                    "eta_remaining",
+                    &[("eta", analytics::format_eta(secs, lang))],
+                ));
             }
-            if let Some(time) = info.and_then(|i| i.last_charged_at).and_then(analytics::format_charged_time) {
+            if let Some(time) = info
+                .and_then(|i| i.last_charged_at)
+                .and_then(analytics::format_charged_time)
+            {
                 meta_parts.push(lang.t_fmt("last_charged", &[("time", time)]));
             }
             let bars: Vec<f32> = info
@@ -397,7 +416,12 @@ fn update(window: &DetailsWindow, shared: &Arc<Mutex<WindowState>>) {
     let status = if state.snapshot.warnings.is_empty() {
         lang.t_fmt("status_auto", &[("interval", interval)])
     } else {
-        let translated_warnings: Vec<_> = state.snapshot.warnings.iter().map(|w| lang.message(w)).collect();
+        let translated_warnings: Vec<_> = state
+            .snapshot
+            .warnings
+            .iter()
+            .map(|w| lang.message(w))
+            .collect();
         format!(
             "{} {}",
             lang.t_fmt("status_auto_short", &[("interval", interval)]),
@@ -407,7 +431,11 @@ fn update(window: &DetailsWindow, shared: &Arc<Mutex<WindowState>>) {
     window.set_status(SharedString::from(status));
 }
 
-fn sync_device_rows(current: &ModelRc<DeviceRow>, next: Vec<DeviceRow>, set_model: impl FnOnce(ModelRc<DeviceRow>)) {
+fn sync_device_rows(
+    current: &ModelRc<DeviceRow>,
+    next: Vec<DeviceRow>,
+    set_model: impl FnOnce(ModelRc<DeviceRow>),
+) {
     let Some(model) = current.as_any().downcast_ref::<VecModel<DeviceRow>>() else {
         set_model(ModelRc::from(Rc::new(VecModel::from(next))));
         return;
