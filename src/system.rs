@@ -3,6 +3,7 @@ use crate::{
     model::{Device, State, identify},
 };
 use anyhow::Result;
+use futures_util::StreamExt;
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -11,17 +12,19 @@ use std::{
     time::{Duration, Instant},
 };
 use zbus::{
-    MatchRule,
-    blocking::{Connection, MessageIterator, Proxy, connection::Builder, fdo::DBusProxy},
-    message::Type as MessageType,
-    zvariant::{OwnedObjectPath, OwnedValue},
+    Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant, Proxy, block_on,
+    connection::Builder, fdo::DBusProxy, message::Type as MessageType,
 };
 
-type Properties = HashMap<String, OwnedValue>;
+type Properties = HashMap<String, OwnedVariant>;
 type Objects = HashMap<OwnedObjectPath, HashMap<String, Properties>>;
 
 fn text(props: &Properties, key: &str) -> String {
-    props.get(key).and_then(|v| <&str>::try_from(v).ok()).unwrap_or_default().into()
+    props
+        .get(key)
+        .and_then(|v| <&str>::try_from(v).ok())
+        .unwrap_or_default()
+        .into()
 }
 fn boolean(props: &Properties, key: &str) -> Option<bool> {
     props.get(key).and_then(|v| bool::try_from(v).ok())
@@ -35,7 +38,11 @@ fn uint(props: &Properties, key: &str) -> Option<u32> {
 
 pub fn scan(rows: &mut Vec<Device>, warnings: &mut Vec<String>) {
     let sysfs_entries = sysfs(rows);
-    let connection = Builder::system().and_then(|b| b.method_timeout(Duration::from_secs(3)).build());
+    let connection = block_on(
+        Builder::system()
+            .method_timeout(Duration::from_secs(3))
+            .build(),
+    );
     match connection {
         Ok(c) => {
             if let Err(e) = bluez(&c, rows) {
@@ -54,7 +61,11 @@ const WATCHER_MAX_DELAY: Duration = Duration::from_secs(2);
 
 /// Listens for UPower, BlueZ, and sleep-resume signals on the system bus and triggers debounced refreshes.
 pub fn spawn_watcher(event_tx: mpsc::Sender<Event>) {
-    let Ok(connection) = Builder::system().and_then(|b| b.method_timeout(Duration::from_secs(3)).build()) else {
+    let Ok(connection) = block_on(
+        Builder::system()
+            .method_timeout(Duration::from_secs(3))
+            .build(),
+    ) else {
         return;
     };
     spawn_watcher_on(connection, event_tx, WATCHER_DEBOUNCE, WATCHER_MAX_DELAY);
@@ -88,46 +99,51 @@ fn spawn_watcher_on(
     });
 
     std::thread::spawn(move || {
-        let Ok(dbus) = DBusProxy::new(&connection) else { return; };
+        let Ok(dbus) = block_on(DBusProxy::new(&connection)) else {
+            return;
+        };
         let rules = [
             MatchRule::builder()
                 .msg_type(MessageType::Signal)
                 .interface("org.freedesktop.UPower")
-                .map(|b| b.build()),
+                .build(),
             MatchRule::builder()
                 .msg_type(MessageType::Signal)
                 .interface("org.freedesktop.DBus.Properties")
-                .and_then(|b| b.member("PropertiesChanged"))
-                .and_then(|b| b.arg(0, "org.freedesktop.UPower.Device"))
-                .map(|b| b.build()),
+                .member("PropertiesChanged")
+                .arg(0, "org.freedesktop.UPower.Device")
+                .build(),
             MatchRule::builder()
                 .msg_type(MessageType::Signal)
                 .interface("org.freedesktop.DBus.Properties")
-                .and_then(|b| b.member("PropertiesChanged"))
-                .and_then(|b| b.arg(0, "org.bluez.Device1"))
-                .map(|b| b.build()),
+                .member("PropertiesChanged")
+                .arg(0, "org.bluez.Device1")
+                .build(),
             MatchRule::builder()
                 .msg_type(MessageType::Signal)
                 .interface("org.freedesktop.DBus.Properties")
-                .and_then(|b| b.member("PropertiesChanged"))
-                .and_then(|b| b.arg(0, "org.bluez.Battery1"))
-                .map(|b| b.build()),
+                .member("PropertiesChanged")
+                .arg(0, "org.bluez.Battery1")
+                .build(),
             MatchRule::builder()
                 .msg_type(MessageType::Signal)
                 .interface("org.freedesktop.DBus.ObjectManager")
-                .and_then(|b| b.sender("org.bluez"))
-                .map(|b| b.build()),
+                .sender("org.bluez")
+                .build(),
             MatchRule::builder()
                 .msg_type(MessageType::Signal)
                 .interface("org.freedesktop.login1.Manager")
-                .and_then(|b| b.member("PrepareForSleep"))
-                .map(|b| b.build()),
+                .member("PrepareForSleep")
+                .build(),
         ];
         for rule in rules.into_iter().flatten() {
-            let _ = dbus.add_match_rule(rule);
+            let _ = block_on(dbus.add_match_rule(rule));
         }
-        for message in MessageIterator::from(&connection) {
-            let Ok(message) = message else { break; };
+        let mut messages = MessageStream::from(&connection);
+        while let Some(message) = block_on(messages.next()) {
+            let Ok(message) = message else {
+                break;
+            };
             if should_refresh_for_signal(&message) && signal_tx.send(()).is_err() {
                 break;
             }
@@ -144,7 +160,10 @@ fn should_refresh_for_signal(message: &zbus::Message) -> bool {
     let member = header.member().map(|m| m.as_str());
     match (interface, member) {
         (Some("org.freedesktop.UPower"), Some("DeviceAdded" | "DeviceRemoved")) => true,
-        (Some("org.freedesktop.DBus.ObjectManager"), Some("InterfacesAdded" | "InterfacesRemoved")) => true,
+        (
+            Some("org.freedesktop.DBus.ObjectManager"),
+            Some("InterfacesAdded" | "InterfacesRemoved"),
+        ) => true,
         (Some("org.freedesktop.DBus.Properties"), Some("PropertiesChanged")) => {
             let path = header.path().map(|p| p.as_str()).unwrap_or_default();
             if path.ends_with("/DisplayDevice") || path.contains("/line_power_") {
@@ -152,16 +171,19 @@ fn should_refresh_for_signal(message: &zbus::Message) -> bool {
             }
             let Ok((changed_iface, changed_props, invalidated_props)) = message
                 .body()
-                .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+                .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
             else {
                 return false;
             };
             let has_any = |keys: &[&str]| {
-                keys.iter()
-                    .any(|k| changed_props.contains_key(*k) || invalidated_props.iter().any(|inv| inv == k))
+                keys.iter().any(|k| {
+                    changed_props.contains_key(*k) || invalidated_props.iter().any(|inv| inv == k)
+                })
             };
             match changed_iface.as_str() {
-                "org.freedesktop.UPower.Device" => has_any(&["Percentage", "BatteryLevel", "State", "IsPresent"]),
+                "org.freedesktop.UPower.Device" => {
+                    has_any(&["Percentage", "BatteryLevel", "State", "IsPresent"])
+                }
                 "org.bluez.Device1" => has_any(&["Connected", "ServicesResolved", "Name", "Alias"]),
                 "org.bluez.Battery1" => has_any(&["Percentage"]),
                 _ => false,
@@ -169,15 +191,23 @@ fn should_refresh_for_signal(message: &zbus::Message) -> bool {
         }
         (Some("org.freedesktop.login1.Manager"), Some("PrepareForSleep")) => {
             // Trigger refresh only on resume (active == false), not when entering sleep.
-            message.body().deserialize::<bool>().is_ok_and(|going_to_sleep| !going_to_sleep)
+            message
+                .body()
+                .deserialize::<bool>()
+                .is_ok_and(|going_to_sleep| !going_to_sleep)
         }
         _ => false,
     }
 }
 
 fn bluez(c: &Connection, rows: &mut Vec<Device>) -> Result<()> {
-    let manager = Proxy::new(c, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager")?;
-    let objects: Objects = manager.call("GetManagedObjects", &())?;
+    let manager = block_on(Proxy::new(
+        c,
+        "org.bluez",
+        "/",
+        "org.freedesktop.DBus.ObjectManager",
+    ))?;
+    let objects: Objects = block_on(manager.call("GetManagedObjects", &()))?;
     for interfaces in objects.values() {
         apply_bluez(rows, interfaces);
     }
@@ -185,27 +215,42 @@ fn bluez(c: &Connection, rows: &mut Vec<Device>) -> Result<()> {
 }
 
 fn apply_bluez(rows: &mut Vec<Device>, interfaces: &HashMap<String, Properties>) {
-    let Some(device) = interfaces.get("org.bluez.Device1") else { return; };
+    let Some(device) = interfaces.get("org.bluez.Device1") else {
+        return;
+    };
     if boolean(device, "Connected") != Some(true) {
         return;
     }
-    let Some(id) = bluetooth_id(&text(device, "Address")) else { return; };
+    let Some(id) = bluetooth_id(&text(device, "Address")) else {
+        return;
+    };
     let name = text(device, "Name");
     let alias = text(device, "Alias");
     let known = identify(&format!("{name} {alias}"));
-    let percent = interfaces.get("org.bluez.Battery1")
+    let percent = interfaces
+        .get("org.bluez.Battery1")
         .and_then(|props| byte(props, "Percentage"))
         .filter(|p| *p <= 100);
     if percent.is_none() && known.is_none() {
         return;
     }
-    let label = if alias.trim().is_empty() { name.trim() } else { alias.trim() };
+    let label = if alias.trim().is_empty() {
+        name.trim()
+    } else {
+        alias.trim()
+    };
     let row = system_device(rows, &id, public_name(label, "Bluetooth device"));
     if let Some(key) = known {
         row.legacy_id = Some(key.into());
     }
     if let Some(p) = percent {
-        row.reading(Some(p), None, row.charging, known == Some("logitech"), "BlueZ · Bluetooth");
+        row.reading(
+            Some(p),
+            None,
+            row.charging,
+            known == Some("logitech"),
+            "BlueZ · Bluetooth",
+        );
     } else if row.state != State::Ready {
         row.state = State::Unavailable;
         row.detail = "Bluetooth is connected, but BlueZ has no battery reading".into();
@@ -213,7 +258,11 @@ fn apply_bluez(rows: &mut Vec<Device>, interfaces: &HashMap<String, Properties>)
 }
 
 fn public_name<'a>(name: &'a str, fallback: &'a str) -> &'a str {
-    if name.is_empty() || bluetooth_id(name).is_some() { fallback } else { name }
+    if name.is_empty() || bluetooth_id(name).is_some() {
+        fallback
+    } else {
+        name
+    }
 }
 
 #[derive(Default)]
@@ -223,11 +272,23 @@ struct PowerSupplies {
 }
 
 fn upower(c: &Connection, rows: &mut Vec<Device>, sysfs_entries: &PowerSupplies) -> Result<()> {
-    let root = Proxy::new(c, "org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower")?;
-    let paths: Vec<OwnedObjectPath> = root.call("EnumerateDevices", &())?;
+    let root = block_on(Proxy::new(
+        c,
+        "org.freedesktop.UPower",
+        "/org/freedesktop/UPower",
+        "org.freedesktop.UPower",
+    ))?;
+    let paths: Vec<OwnedObjectPath> = block_on(root.call("EnumerateDevices", &()))?;
     for path in paths {
-        let proxy = Proxy::new(c, "org.freedesktop.UPower", path.as_str(), "org.freedesktop.DBus.Properties")?;
-        let Ok(props) = proxy.call::<_, _, Properties>("GetAll", &("org.freedesktop.UPower.Device",)) else {
+        let proxy = block_on(Proxy::new(
+            c,
+            "org.freedesktop.UPower",
+            path.as_str(),
+            "org.freedesktop.DBus.Properties",
+        ))?;
+        let Ok(props) =
+            block_on(proxy.call::<_, _, Properties>("GetAll", &("org.freedesktop.UPower.Device",)))
+        else {
             // A device can disappear between enumeration and GetAll.
             continue;
         };
@@ -236,15 +297,24 @@ fn upower(c: &Connection, rows: &mut Vec<Device>, sysfs_entries: &PowerSupplies)
     Ok(())
 }
 
-fn apply_upower(rows: &mut Vec<Device>, path: &str, props: &Properties, sysfs_entries: &PowerSupplies) {
+fn apply_upower(
+    rows: &mut Vec<Device>,
+    path: &str,
+    props: &Properties,
+    sysfs_entries: &PowerSupplies,
+) {
     if boolean(props, "IsPresent") == Some(false) || boolean(props, "PowerSupply") == Some(true) {
         return;
     }
     let name = format!("{} {}", text(props, "Vendor"), text(props, "Model"));
     let name = name.trim();
     let known = identify(name);
-    if known.is_none() && (boolean(props, "PowerSupply") != Some(false)
-        || !matches!(uint(props, "Type"), Some(5 | 6 | 12..=14 | 17..=19 | 21 | 22 | 26 | 28)))
+    if known.is_none()
+        && (boolean(props, "PowerSupply") != Some(false)
+            || !matches!(
+                uint(props, "Type"),
+                Some(5 | 6 | 12..=14 | 17..=19 | 21 | 22 | 26 | 28)
+            ))
     {
         return;
     }
@@ -253,7 +323,13 @@ fn apply_upower(rows: &mut Vec<Device>, path: &str, props: &Properties, sysfs_en
     if sysfs_entries.offline.contains(native_name) {
         return;
     }
-    let id = resolve_upower_id(native_name, path, name, &text(props, "Serial"), &sysfs_entries.ids);
+    let id = resolve_upower_id(
+        native_name,
+        path,
+        name,
+        &text(props, "Serial"),
+        &sysfs_entries.ids,
+    );
     let status = match uint(props, "State") {
         Some(1) => Some(true),
         Some(2 | 4) => Some(false),
@@ -289,10 +365,16 @@ fn apply_upower(rows: &mut Vec<Device>, path: &str, props: &Properties, sysfs_en
     if percent.is_none() && coarse.is_none() {
         return;
     }
-    row.reading(percent, coarse.map(str::to_owned), row.charging.or(status),
-        coarse.is_some() || known == Some("logitech"), "UPower");
+    row.reading(
+        percent,
+        coarse.map(str::to_owned),
+        row.charging.or(status),
+        coarse.is_some() || known == Some("logitech"),
+        "UPower",
+    );
     if let Some(ts) = props.get("UpdateTime").and_then(|v| u64::try_from(v).ok())
-        && ts > 0 && ts <= row.updated_at.unwrap_or_default()
+        && ts > 0
+        && ts <= row.updated_at.unwrap_or_default()
     {
         row.updated_at = Some(ts);
     } else {
@@ -325,7 +407,10 @@ pub(crate) fn bluetooth_id(address: &str) -> Option<String> {
         }
         canonical.push_str(&part.to_ascii_lowercase());
     }
-    parts.next().is_none().then(|| detected_id("bluetooth", &canonical))
+    parts
+        .next()
+        .is_none()
+        .then(|| detected_id("bluetooth", &canonical))
 }
 
 pub(crate) fn find_bluetooth_id(text: &str) -> Option<String> {
@@ -396,7 +481,9 @@ fn resolve_upower_id(
     serial: &str,
     sysfs_entries: &HashMap<String, String>,
 ) -> String {
-    sysfs_entries.get(native_name).cloned()
+    sysfs_entries
+        .get(native_name)
+        .cloned()
         .or_else(|| find_bluetooth_id(serial))
         .or_else(|| find_bluetooth_id(native_name))
         .unwrap_or_else(|| {
@@ -419,7 +506,10 @@ pub(crate) fn detected_id(source: &str, identity: &str) -> String {
 }
 
 fn read(path: &Path, name: &str) -> String {
-    fs::read_to_string(path.join(name)).unwrap_or_default().trim().into()
+    fs::read_to_string(path.join(name))
+        .unwrap_or_default()
+        .trim()
+        .into()
 }
 
 fn sysfs_reading(capacity: &str, capacity_level: &str) -> (Option<u8>, Option<&'static str>) {
@@ -441,12 +531,16 @@ fn sysfs_reading(capacity: &str, capacity_level: &str) -> (Option<u8>, Option<&'
 }
 
 fn hidpp_offline(name: &str, path: &Path) -> bool {
-    name.starts_with("hidpp_battery_") && read(path, "online") == "0" && read(path, "status") == "Unknown"
+    name.starts_with("hidpp_battery_")
+        && read(path, "online") == "0"
+        && read(path, "status") == "Unknown"
 }
 
 fn sysfs(rows: &mut Vec<Device>) -> PowerSupplies {
     let mut seen = PowerSupplies::default();
-    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else { return seen; };
+    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+        return seen;
+    };
     for entry in entries.flatten() {
         let p = entry.path();
         let entry_name = entry.file_name().to_string_lossy().into_owned();
@@ -480,8 +574,13 @@ fn sysfs(rows: &mut Vec<Device>) -> PowerSupplies {
         let row = system_device(rows, &id, public_name(trimmed_name, "Wireless device"));
         row.receiver = receiver;
         row.legacy_id = known.map(str::to_owned);
-        row.reading(percent, level.map(str::to_owned), charging, level.is_some() || known == Some("logitech"),
-            "Linux power_supply");
+        row.reading(
+            percent,
+            level.map(str::to_owned),
+            charging,
+            level.is_some() || known == Some("logitech"),
+            "Linux power_supply",
+        );
     }
     seen
 }
@@ -490,18 +589,24 @@ fn sysfs(rows: &mut Vec<Device>) -> PowerSupplies {
 mod tests {
     use super::*;
 
-    fn string(value: &str) -> OwnedValue {
-        OwnedValue::from(zbus::zvariant::Str::from(value.to_owned()))
+    fn string(value: &str) -> OwnedVariant {
+        OwnedVariant::from(zbus::Str::from(value.to_owned()))
     }
 
     fn bluetooth(name: &str, address: &str, percent: u8) -> HashMap<String, Properties> {
         HashMap::from([
-            ("org.bluez.Device1".into(), HashMap::from([
-                ("Address".into(), string(address)),
-                ("Name".into(), string(name)),
-                ("Connected".into(), true.into()),
-            ])),
-            ("org.bluez.Battery1".into(), HashMap::from([("Percentage".into(), percent.into())])),
+            (
+                "org.bluez.Device1".into(),
+                HashMap::from([
+                    ("Address".into(), string(address)),
+                    ("Name".into(), string(name)),
+                    ("Connected".into(), true.into()),
+                ]),
+            ),
+            (
+                "org.bluez.Battery1".into(),
+                HashMap::from([("Percentage".into(), percent.into())]),
+            ),
         ])
     }
 
@@ -523,7 +628,9 @@ mod tests {
         let b = bluetooth("8BitDo Pro 2", "02:00:00:00:00:02", 95);
         for order in [[&a, &b], [&b, &a]] {
             let mut rows = Vec::new();
-            for entry in order { apply_bluez(&mut rows, entry); }
+            for entry in order {
+                apply_bluez(&mut rows, entry);
+            }
             assert_eq!(rows.len(), 2);
             assert_ne!(rows[0].id, rows[1].id);
             rows.sort_by_key(|row| row.percent);
@@ -538,9 +645,19 @@ mod tests {
         let bt = bluetooth("Test Headset", address, 9);
         let mut rows = Vec::new();
         apply_bluez(&mut rows, &bt);
-        apply_upower(&mut rows, "/other", &power("02:00:00:00:00:02"), &PowerSupplies::default());
+        apply_upower(
+            &mut rows,
+            "/other",
+            &power("02:00:00:00:00:02"),
+            &PowerSupplies::default(),
+        );
         assert_eq!(rows[0].charging, None);
-        apply_upower(&mut rows, "/first", &power(address), &PowerSupplies::default());
+        apply_upower(
+            &mut rows,
+            "/first",
+            &power(address),
+            &PowerSupplies::default(),
+        );
         assert_eq!(rows[0].charging, Some(true));
         assert_eq!(rows[0].percent, Some(9));
         assert!(!rows[0].is_low_battery_at(25));
@@ -572,7 +689,11 @@ mod tests {
         let mut rows = Vec::new();
         apply_upower(&mut rows, "/test", &props, &PowerSupplies::default());
         assert!(rows[0].updated_at.unwrap() >= now);
-        assert!(rows[0].source_label(crate::i18n::ResolvedLanguage::Russian).contains("опрос"));
+        assert!(
+            rows[0]
+                .source_label(crate::i18n::ResolvedLanguage::Russian)
+                .contains("опрос")
+        );
     }
 
     #[test]
@@ -597,7 +718,10 @@ mod tests {
         let mut supplies = PowerSupplies::default();
         supplies.offline.insert("hidpp_battery_0".into());
         let mut props = power("mouse-serial");
-        props.insert("NativePath".into(), string("/sys/class/power_supply/hidpp_battery_0"));
+        props.insert(
+            "NativePath".into(),
+            string("/sys/class/power_supply/hidpp_battery_0"),
+        );
         let mut rows = Vec::new();
         apply_upower(&mut rows, "/mouse", &props, &supplies);
         assert!(rows.is_empty());
@@ -696,63 +820,79 @@ mod tests {
         BufReader::new(bus.0.stdout.as_mut().unwrap()).read_line(&mut address)?;
         let address = address.trim().to_owned();
 
-        let watcher_conn = Builder::address(address.as_str())?
-            .method_timeout(Duration::from_secs(3))
-            .build()?;
-        let emitter_conn = Builder::address(address.as_str())?
-            .method_timeout(Duration::from_secs(3))
-            .build()?;
+        let watcher_conn = block_on(
+            Builder::address(address.as_str())
+                .method_timeout(Duration::from_secs(3))
+                .build(),
+        )?;
+        let emitter_conn = block_on(
+            Builder::address(address.as_str())
+                .method_timeout(Duration::from_secs(3))
+                .build(),
+        )?;
         let (tx, rx) = mpsc::channel();
-        spawn_watcher_on(watcher_conn, tx, Duration::from_millis(80), Duration::from_millis(300));
+        spawn_watcher_on(
+            watcher_conn,
+            tx,
+            Duration::from_millis(80),
+            Duration::from_millis(300),
+        );
         std::thread::sleep(Duration::from_millis(120));
 
         // Entering sleep and unrelated property churn (RSSI, UpdateTime, DisplayDevice) must not trigger a refresh.
-        emitter_conn.emit_signal(
+        block_on(emitter_conn.emit_signal(
             None::<&str>,
             "/org/freedesktop/login1",
             "org.freedesktop.login1.Manager",
             "PrepareForSleep",
             &(true,),
-        )?;
-        let rssi_props: HashMap<&str, zbus::zvariant::Value<'_>> =
-            HashMap::from([("RSSI", zbus::zvariant::Value::I16(-60))]);
+        ))?;
+        let rssi_props: HashMap<&str, zbus::Variant<'_>> =
+            HashMap::from([("RSSI", zbus::Variant::I16(-60))]);
         let empty_invalid: Vec<&str> = Vec::new();
-        emitter_conn.emit_signal(
+        block_on(emitter_conn.emit_signal(
             None::<&str>,
             "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF",
             "org.freedesktop.DBus.Properties",
             "PropertiesChanged",
             &("org.bluez.Device1", rssi_props, empty_invalid.clone()),
-        )?;
-        let display_props: HashMap<&str, zbus::zvariant::Value<'_>> =
-            HashMap::from([("Percentage", zbus::zvariant::Value::F64(80.0))]);
-        emitter_conn.emit_signal(
+        ))?;
+        let display_props: HashMap<&str, zbus::Variant<'_>> =
+            HashMap::from([("Percentage", zbus::Variant::F64(80.0))]);
+        block_on(emitter_conn.emit_signal(
             None::<&str>,
             "/org/freedesktop/UPower/devices/DisplayDevice",
             "org.freedesktop.DBus.Properties",
             "PropertiesChanged",
-            &("org.freedesktop.UPower.Device", display_props, empty_invalid.clone()),
-        )?;
+            &(
+                "org.freedesktop.UPower.Device",
+                display_props,
+                empty_invalid.clone(),
+            ),
+        ))?;
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
 
         // Burst of resume + relevant UPower percentage signal should coalesce into a single refresh.
-        emitter_conn.emit_signal(
+        block_on(emitter_conn.emit_signal(
             None::<&str>,
             "/org/freedesktop/login1",
             "org.freedesktop.login1.Manager",
             "PrepareForSleep",
             &(false,),
-        )?;
-        let pct_props: HashMap<&str, zbus::zvariant::Value<'_>> =
-            HashMap::from([("Percentage", zbus::zvariant::Value::F64(75.0))]);
-        emitter_conn.emit_signal(
+        ))?;
+        let pct_props: HashMap<&str, zbus::Variant<'_>> =
+            HashMap::from([("Percentage", zbus::Variant::F64(75.0))]);
+        block_on(emitter_conn.emit_signal(
             None::<&str>,
             "/org/freedesktop/UPower/devices/mouse_0",
             "org.freedesktop.DBus.Properties",
             "PropertiesChanged",
             &("org.freedesktop.UPower.Device", pct_props, empty_invalid),
-        )?;
-        assert!(matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Event::Command(Command::Refresh))));
+        ))?;
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok(Event::Command(Command::Refresh))
+        ));
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
         Ok(())
     }

@@ -528,47 +528,73 @@ pub fn create(tx: mpsc::Sender<Event>, dismiss: Rc<Cell<bool>>) -> anyhow::Resul
     panel.on_dismiss(move || dismiss.set(true));
 
     let sender = tx.clone();
-    panel.on_quit(move || { let _ = sender.send(Event::Command(Command::Quit)); });
+    panel.on_quit(move || {
+        let _ = sender.send(Event::Command(Command::Quit));
+    });
     let sender = tx.clone();
-    panel.on_refresh(move || { let _ = sender.send(Event::Command(Command::Refresh)); });
+    panel.on_refresh(move || {
+        let _ = sender.send(Event::Command(Command::Refresh));
+    });
     let sender = tx.clone();
-    panel.on_open_details(move || { let _ = sender.send(Event::Command(Command::OpenWindow)); });
+    panel.on_open_details(move || {
+        let _ = sender.send(Event::Command(Command::OpenWindow));
+    });
     let sender = tx.clone();
-    panel.on_test_notification(move || { let _ = sender.send(Event::Command(Command::TestNotification)); });
+    panel.on_test_notification(move || {
+        let _ = sender.send(Event::Command(Command::TestNotification));
+    });
 
     let sender = tx.clone();
     panel.on_set_orientation(move |index| {
-        if let Some(orientation) = usize::try_from(index).ok().and_then(|i| Orientation::OPTIONS.get(i)) {
+        if let Some(orientation) = usize::try_from(index)
+            .ok()
+            .and_then(|i| Orientation::OPTIONS.get(i))
+        {
             let _ = sender.send(Event::Command(Command::SetOrientation(*orientation)));
         }
     });
     let sender = tx.clone();
     panel.on_set_style(move |index| {
-        if let Some(style) = usize::try_from(index).ok().and_then(|i| Style::OPTIONS.get(i)) {
+        if let Some(style) = usize::try_from(index)
+            .ok()
+            .and_then(|i| Style::OPTIONS.get(i))
+        {
             let _ = sender.send(Event::Command(Command::SetStyle(*style)));
         }
     });
     let sender = tx.clone();
     panel.on_set_theme(move |index| {
-        if let Some(theme) = usize::try_from(index).ok().and_then(|i| ThemePreference::OPTIONS.get(i)) {
+        if let Some(theme) = usize::try_from(index)
+            .ok()
+            .and_then(|i| ThemePreference::OPTIONS.get(i))
+        {
             let _ = sender.send(Event::Command(Command::SetTheme(*theme)));
         }
     });
     let sender = tx.clone();
     panel.on_set_language(move |index| {
-        if let Some(language) = usize::try_from(index).ok().and_then(|i| Language::OPTIONS.get(i)) {
+        if let Some(language) = usize::try_from(index)
+            .ok()
+            .and_then(|i| Language::OPTIONS.get(i))
+        {
             let _ = sender.send(Event::Command(Command::SetLanguage(*language)));
         }
     });
     let sender = tx.clone();
     panel.on_set_threshold(move |index| {
-        if let Some(&threshold) = usize::try_from(index).ok().and_then(|i| THRESHOLD_OPTIONS.get(i)) {
+        if let Some(&threshold) = usize::try_from(index)
+            .ok()
+            .and_then(|i| THRESHOLD_OPTIONS.get(i))
+        {
             let _ = sender.send(Event::Command(Command::SetThreshold(threshold)));
         }
     });
     let sender = tx.clone();
     panel.on_set_poll_interval(move |index| {
-        if let Some(&seconds) = usize::try_from(index).ok().and_then(|i| POLL_INTERVAL_OPTIONS.get(i)) {
+        if let Some(&seconds) = usize::try_from(index)
+            .ok()
+            .and_then(|i| POLL_INTERVAL_OPTIONS.get(i))
+        {
             let _ = sender.send(Event::Command(Command::SetPollInterval(seconds)));
         }
     });
@@ -600,7 +626,10 @@ pub fn create(tx: mpsc::Sender<Event>, dismiss: Rc<Cell<bool>>) -> anyhow::Resul
 
 fn string_model(values: impl IntoIterator<Item = String>) -> ModelRc<SharedString> {
     ModelRc::from(Rc::new(VecModel::from(
-        values.into_iter().map(SharedString::from).collect::<Vec<_>>(),
+        values
+            .into_iter()
+            .map(SharedString::from)
+            .collect::<Vec<_>>(),
     )))
 }
 
@@ -632,7 +661,9 @@ pub fn update(
         poll_interval: lang.t("poll_interval").into(),
         notification_sound: lang.t("notification_sound").into(),
         autostart: lang.t("autostart").into(),
-        restore_hidden: lang.t_fmt("restore_hidden", &[("count", hidden_count.to_string())]).into(),
+        restore_hidden: lang
+            .t_fmt("restore_hidden", &[("count", hidden_count.to_string())])
+            .into(),
         test_notification: lang.t("test_notification").into(),
         open_window: lang.t("open_window").into(),
         mute_device: lang.t("mute_device").into(),
@@ -668,7 +699,9 @@ pub fn update(
         }
     })));
     panel.set_poll_interval_options(string_model(
-        POLL_INTERVAL_OPTIONS.iter().map(|&secs| lang.format_interval(secs)),
+        POLL_INTERVAL_OPTIONS
+            .iter()
+            .map(|&secs| lang.format_interval(secs)),
     ));
     let rows = snapshot
         .visible_devices(appearance)
@@ -676,7 +709,12 @@ pub fn update(
             let eta = analytics_map
                 .get(&device.id)
                 .and_then(|info| info.eta_secs)
-                .map(|secs| lang.t_fmt("eta_remaining", &[("eta", analytics::format_eta(secs, lang))]))
+                .map(|secs| {
+                    lang.t_fmt(
+                        "eta_remaining",
+                        &[("eta", analytics::format_eta(secs, lang))],
+                    )
+                })
                 .unwrap_or_default();
             PanelRow {
                 id: device.id.clone().into(),
@@ -738,7 +776,11 @@ pub fn update(
     panel.set_hidden_count(hidden_count as i32);
 }
 
-fn sync_panel_rows(current: &ModelRc<PanelRow>, next: Vec<PanelRow>, set_model: impl FnOnce(ModelRc<PanelRow>)) {
+fn sync_panel_rows(
+    current: &ModelRc<PanelRow>,
+    next: Vec<PanelRow>,
+    set_model: impl FnOnce(ModelRc<PanelRow>),
+) {
     let Some(model) = current.as_any().downcast_ref::<VecModel<PanelRow>>() else {
         set_model(ModelRc::from(Rc::new(VecModel::from(next))));
         return;
@@ -789,14 +831,33 @@ mod tests {
         panel.set_panel_height(480.0);
         let mut device = crate::model::Device::new("probe", "ZAOPIN Z2 Max", "");
         device.reading(Some(45), None, Some(false), true, "USB HID · Compx");
-        let snapshot = Snapshot { version: "test", checked_at: 0, devices: vec![device], warnings: vec![] };
-        let russian = Appearance { language: Language::Russian, ..Appearance::default() };
+        let snapshot = Snapshot {
+            version: "test",
+            checked_at: 0,
+            devices: vec![device],
+            warnings: vec![],
+        };
+        let russian = Appearance {
+            language: Language::Russian,
+            ..Appearance::default()
+        };
         let mut analytics_map = BTreeMap::new();
         analytics_map.insert(
             "probe".into(),
-            DeviceAnalytics { eta_secs: Some(14 * 3600), last_charged_at: None, bars: vec![60, 45] },
+            DeviceAnalytics {
+                eta_secs: Some(14 * 3600),
+                last_charged_at: None,
+                bars: vec![60, 45],
+            },
         );
-        update(&panel, &snapshot, &russian, &analytics_map, ResolvedTheme::Dark, false);
+        update(
+            &panel,
+            &snapshot,
+            &russian,
+            &analytics_map,
+            ResolvedTheme::Dark,
+            false,
+        );
         panel.show().unwrap();
         let mut pixels = vec![PremultipliedRgbaColor::default(); 800 * 700];
         let mut render = || {
@@ -809,8 +870,14 @@ mod tests {
         let click = |x, y| {
             let position = LogicalPosition::new(x, y);
             surface.dispatch_event(WindowEvent::PointerMoved { position });
-            surface.dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
-            surface.dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+            surface.dispatch_event(WindowEvent::PointerPressed {
+                position,
+                button: PointerEventButton::Left,
+            });
+            surface.dispatch_event(WindowEvent::PointerReleased {
+                position,
+                button: PointerEventButton::Left,
+            });
         };
         click(100.0, 100.0);
         assert_eq!(panel.get_expanded_id(), "probe");
@@ -819,38 +886,87 @@ mod tests {
         assert!(panel.get_settings());
         render();
         panel.invoke_test_notification();
-        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::TestNotification))));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Event::Command(Command::TestNotification))
+        ));
         assert!(!dismiss.get());
         assert!(panel.get_settings());
         panel.invoke_set_orientation(1);
-        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetOrientation(Orientation::Left)))));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Event::Command(Command::SetOrientation(Orientation::Left)))
+        ));
         panel.invoke_set_style(0);
-        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetStyle(Style::Color)))));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Event::Command(Command::SetStyle(Style::Color)))
+        ));
         panel.invoke_set_theme(1);
-        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetTheme(ThemePreference::Light)))));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Event::Command(Command::SetTheme(ThemePreference::Light)))
+        ));
         panel.invoke_set_language(1);
-        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetLanguage(Language::English)))));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Event::Command(Command::SetLanguage(Language::English)))
+        ));
         panel.invoke_set_threshold(3);
-        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetThreshold(20)))));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Event::Command(Command::SetThreshold(20)))
+        ));
         panel.invoke_set_poll_interval(2);
-        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetPollInterval(60)))));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Event::Command(Command::SetPollInterval(60)))
+        ));
         panel.invoke_set_sound(false);
-        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetSound(false)))));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Event::Command(Command::SetSound(false)))
+        ));
         panel.invoke_set_autostart(true);
-        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetAutostart(true)))));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Event::Command(Command::SetAutostart(true)))
+        ));
         panel.invoke_refresh();
-        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::Refresh))));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Event::Command(Command::Refresh))
+        ));
         panel.invoke_toggle_mute("probe".into());
-        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::ToggleMute(ref id))) if id == "probe"));
+        assert!(
+            matches!(commands.try_recv(), Ok(Event::Command(Command::ToggleMute(ref id))) if id == "probe")
+        );
         panel.invoke_hide_device("probe".into());
-        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::HideDevice(ref id))) if id == "probe"));
+        assert!(
+            matches!(commands.try_recv(), Ok(Event::Command(Command::HideDevice(ref id))) if id == "probe")
+        );
         panel.invoke_restore_hidden();
-        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::RestoreHiddenDevices))));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Event::Command(Command::RestoreHiddenDevices))
+        ));
         panel.invoke_forget_device("probe".into());
-        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::ForgetDevice(ref id))) if id == "probe"));
+        assert!(
+            matches!(commands.try_recv(), Ok(Event::Command(Command::ForgetDevice(ref id))) if id == "probe")
+        );
 
-        let english = Appearance { language: Language::English, ..Appearance::default() };
-        update(&panel, &snapshot, &english, &analytics_map, ResolvedTheme::Light, true);
+        let english = Appearance {
+            language: Language::English,
+            ..Appearance::default()
+        };
+        update(
+            &panel,
+            &snapshot,
+            &english,
+            &analytics_map,
+            ResolvedTheme::Light,
+            true,
+        );
         assert!(panel.get_light_theme());
         assert_eq!(panel.get_tr().settings, "Settings");
         assert_eq!(panel.get_app_version(), "vtest");
@@ -859,12 +975,26 @@ mod tests {
         panel.set_expanded_id("probe".into());
         let mut hidden = english.clone();
         hidden.hidden_devices.insert("probe".into());
-        update(&panel, &snapshot, &hidden, &analytics_map, ResolvedTheme::Light, true);
+        update(
+            &panel,
+            &snapshot,
+            &hidden,
+            &analytics_map,
+            ResolvedTheme::Light,
+            true,
+        );
         assert_eq!(panel.get_expanded_id(), "");
         assert_eq!(panel.get_hidden_count(), 1);
         render();
         let settings_height_with_hidden = panel.get_desired_height();
-        update(&panel, &snapshot, &english, &analytics_map, ResolvedTheme::Light, true);
+        update(
+            &panel,
+            &snapshot,
+            &english,
+            &analytics_map,
+            ResolvedTheme::Light,
+            true,
+        );
         assert_eq!(panel.get_hidden_count(), 0);
         render();
         let settings_height_base = panel.get_desired_height();
@@ -883,7 +1013,9 @@ mod tests {
         click(threshold_box_x, threshold_box_y);
         render();
         assert!(panel.get_dropdown_open());
-        surface.dispatch_event(WindowEvent::KeyPressed { text: slint::platform::Key::Escape.into() });
+        surface.dispatch_event(WindowEvent::KeyPressed {
+            text: slint::platform::Key::Escape.into(),
+        });
         render();
         assert!(!panel.get_dropdown_open());
         assert!(!dismiss.get());
@@ -892,15 +1024,25 @@ mod tests {
         click(threshold_box_x, threshold_box_y);
         render();
         assert!(panel.get_dropdown_open());
-        click(threshold_box_x, threshold_box_y - 16.0 + 4.0 + 6.0 * 32.0 + 16.0);
-        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetThreshold(40)))));
+        click(
+            threshold_box_x,
+            threshold_box_y - 16.0 + 4.0 + 6.0 * 32.0 + 16.0,
+        );
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Event::Command(Command::SetThreshold(40)))
+        ));
         render();
         assert!(!panel.get_dropdown_open());
         // Mouse wheel over the closed dropdown must not change its value.
         for delta_y in [40.0_f32, -40.0_f32] {
             let position = LogicalPosition::new(threshold_box_x, threshold_box_y);
             surface.dispatch_event(WindowEvent::PointerMoved { position });
-            surface.dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y });
+            surface.dispatch_event(WindowEvent::PointerScrolled {
+                position,
+                delta_x: 0.0,
+                delta_y,
+            });
         }
         render();
         assert!(commands.try_recv().is_err());
@@ -912,12 +1054,24 @@ mod tests {
         click(threshold_box_x, threshold_box_y);
         render();
         let popup_pos = LogicalPosition::new(threshold_box_x, threshold_box_y + 40.0);
-        surface.dispatch_event(WindowEvent::PointerMoved { position: popup_pos });
-        surface.dispatch_event(WindowEvent::PointerScrolled { position: popup_pos, delta_x: 0.0, delta_y: -64.0 });
+        surface.dispatch_event(WindowEvent::PointerMoved {
+            position: popup_pos,
+        });
+        surface.dispatch_event(WindowEvent::PointerScrolled {
+            position: popup_pos,
+            delta_x: 0.0,
+            delta_y: -64.0,
+        });
         render();
         // After scrolling down 64px (2 rows), the 5th visible slot (row 4) maps to index 6 (40%).
-        click(threshold_box_x, threshold_box_y - 16.0 + 4.0 + 4.0 * 32.0 + 16.0);
-        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::SetThreshold(40)))));
+        click(
+            threshold_box_x,
+            threshold_box_y - 16.0 + 4.0 + 4.0 * 32.0 + 16.0,
+        );
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Event::Command(Command::SetThreshold(40)))
+        ));
         render();
 
         click(500.0, 100.0);
@@ -928,7 +1082,10 @@ mod tests {
         assert_eq!(panel.get_desired_height(), 58.0);
         render();
         click(80.0, 48.0);
-        assert!(matches!(commands.try_recv(), Ok(Event::Command(Command::Quit))));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Event::Command(Command::Quit))
+        ));
         assert!(dismiss.take());
     }
 
@@ -941,23 +1098,47 @@ mod tests {
         let panel = create(sender, dismiss).unwrap();
         let mut device = crate::model::Device::new("probe", "ZAOPIN Z2 Max", "");
         device.reading(Some(45), None, Some(false), true, "USB HID · Compx");
-        let snapshot = Snapshot { version: "test", checked_at: 0, devices: vec![device], warnings: vec![] };
+        let snapshot = Snapshot {
+            version: "test",
+            checked_at: 0,
+            devices: vec![device],
+            warnings: vec![],
+        };
         panel.show().unwrap();
         for theme in [ResolvedTheme::Dark, ResolvedTheme::Light] {
             for language in [Language::Russian, Language::English] {
-                let appearance = Appearance { language, ..Appearance::default() };
-                update(&panel, &snapshot, &appearance, &BTreeMap::new(), theme, false);
+                let appearance = Appearance {
+                    language,
+                    ..Appearance::default()
+                };
+                update(
+                    &panel,
+                    &snapshot,
+                    &appearance,
+                    &BTreeMap::new(),
+                    theme,
+                    false,
+                );
                 for scale in [1.0_f32, 1.25, 2.0] {
-                    surface.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: scale });
+                    surface.dispatch_event(WindowEvent::ScaleFactorChanged {
+                        scale_factor: scale,
+                    });
                     for page in ["devices", "expanded", "settings", "quit"] {
                         panel.set_settings(page == "settings");
                         panel.set_exit_menu(page == "quit");
-                        panel.set_expanded_id(if page == "expanded" { "probe".into() } else { "".into() });
+                        panel.set_expanded_id(if page == "expanded" {
+                            "probe".into()
+                        } else {
+                            "".into()
+                        });
                         let width = if page == "quit" { 144.0 } else { 288.0 };
                         let height = panel.get_desired_height();
                         panel.set_panel_width(width);
                         panel.set_panel_height(height);
-                        let (w, h) = ((width * scale).round() as usize, (height * scale).round() as usize);
+                        let (w, h) = (
+                            (width * scale).round() as usize,
+                            (height * scale).round() as usize,
+                        );
                         surface.set_size(PhysicalSize::new(w as u32, h as u32));
                         panel.window().request_redraw();
                         slint::platform::update_timers_and_animations();
@@ -966,7 +1147,9 @@ mod tests {
                             renderer.render(&mut full, w);
                             let mut streamed = vec![0; w * h * 4];
                             crate::panel::render_argb(renderer, &mut streamed, w);
-                            for (index, (pixel, actual)) in full.iter().zip(streamed.as_chunks::<4>().0).enumerate() {
+                            for (index, (pixel, actual)) in
+                                full.iter().zip(streamed.as_chunks::<4>().0).enumerate()
+                            {
                                 assert_eq!(
                                     &[pixel.blue, pixel.green, pixel.red, pixel.alpha],
                                     actual,

@@ -1,25 +1,22 @@
 use crate::{
-    Command, Event, Snapshot,
-    analytics::DeviceAnalytics,
-    panel_ui,
-    theme::ResolvedTheme,
+    Command, Event, Snapshot, analytics::DeviceAnalytics, panel_ui, theme::ResolvedTheme,
     tray_icon::Appearance,
 };
 use anyhow::{Context, Result};
-use std::collections::BTreeMap;
 use slint::{
     ComponentHandle, LogicalPosition, PhysicalSize,
     platform::{
         Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
         software_renderer::{
-            LineBufferProvider, MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType, SoftwareRenderer,
+            LineBufferProvider, MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
+            SoftwareRenderer,
         },
     },
 };
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
-    delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry, delegate_seat,
-    delegate_shm, delegate_subcompositor,
+    delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry,
+    delegate_seat, delegate_shm, delegate_subcompositor,
     output::{OutputHandler, OutputState},
     reexports::{
         calloop::{
@@ -37,7 +34,10 @@ use smithay_client_toolkit::{
     },
     shell::{
         WaylandSurface,
-        wlr_layer::{Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure},
+        wlr_layer::{
+            Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+            LayerSurfaceConfigure,
+        },
     },
     shm::{
         Shm, ShmHandler,
@@ -45,17 +45,27 @@ use smithay_client_toolkit::{
     },
     subcompositor::SubcompositorState,
 };
+use std::collections::BTreeMap;
 use std::{cell::Cell, rc::Rc, sync::mpsc};
 use wayland_client::{
     Connection, Dispatch, QueueHandle, WEnum,
     globals::registry_queue_init,
-    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_subsurface::WlSubsurface, wl_surface},
+    protocol::{
+        wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_subsurface::WlSubsurface,
+        wl_surface,
+    },
 };
 
 pub enum Message {
     Toggle(i32, i32),
     ContextMenu(i32, i32),
-    Update(Snapshot, Appearance, BTreeMap<String, DeviceAnalytics>, ResolvedTheme, bool),
+    Update(
+        Snapshot,
+        Appearance,
+        BTreeMap<String, DeviceAnalytics>,
+        ResolvedTheme,
+        bool,
+    ),
     Quit,
 }
 
@@ -73,7 +83,10 @@ impl Panel {
                 let _ = tx.send(Event::Command(Command::PanelUnavailable));
             }
         });
-        Self { sender, thread: Some(thread) }
+        Self {
+            sender,
+            thread: Some(thread),
+        }
     }
 
     pub fn send(&self, message: Message) {
@@ -102,9 +115,11 @@ fn run(tx: mpsc::Sender<Event>, receiver: channel::Channel<Message>) -> Result<(
     let (globals, queue) = registry_queue_init(&connection)?;
     let qh = queue.handle();
     let compositor = CompositorState::bind(&globals, &qh)?;
-    let shell = LayerShell::bind(&globals, &qh).context("The compositor does not support layer-shell")?;
+    let shell =
+        LayerShell::bind(&globals, &qh).context("The compositor does not support layer-shell")?;
     let shm = Shm::bind(&globals, &qh)?;
-    let subcompositor = SubcompositorState::bind(compositor.wl_compositor().clone(), &globals, &qh)?;
+    let subcompositor =
+        SubcompositorState::bind(compositor.wl_compositor().clone(), &globals, &qh)?;
     let viewporter: WpViewporter = globals
         .bind(&qh, 1..=1, ())
         .context("The compositor does not support viewporter")?;
@@ -170,7 +185,9 @@ fn run(tx: mpsc::Sender<Event>, receiver: channel::Channel<Message>) -> Result<(
             return Ok(());
         }
         if state.focus_lost {
-            state.window.dispatch_event(WindowEvent::WindowActiveChanged(false));
+            state
+                .window
+                .dispatch_event(WindowEvent::WindowActiveChanged(false));
             state.close();
         }
         if dismiss.take() {
@@ -224,7 +241,14 @@ impl State {
                 Ok(())
             }
             Message::Update(snapshot, appearance, analytics, theme, autostart) => {
-                panel_ui::update(&self.ui, &snapshot, &appearance, &analytics, theme, autostart);
+                panel_ui::update(
+                    &self.ui,
+                    &snapshot,
+                    &appearance,
+                    &analytics,
+                    theme,
+                    autostart,
+                );
                 Ok(())
             }
             Message::ContextMenu(x, y) => {
@@ -266,7 +290,9 @@ impl State {
         let single_output = choices.len() == 1;
         let selected = choices
             .iter()
-            .position(|(_, info)| activation_geometry(info, native_coordinates, single_output).contains((x, y)))
+            .position(|(_, info)| {
+                activation_geometry(info, native_coordinates, single_output).contains((x, y))
+            })
             .unwrap_or_default();
         let (output, info) = choices.swap_remove(selected);
         let geometry = activation_geometry(&info, native_coordinates, single_output);
@@ -297,9 +323,14 @@ impl State {
         layer.set_size(0, 0);
         layer.set_exclusive_zone(0);
         layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
-        let (subsurface, surface) = self.subcompositor.create_subsurface(layer.wl_surface().clone(), qh);
+        let (subsurface, surface) = self
+            .subcompositor
+            .create_subsurface(layer.wl_surface().clone(), qh);
         surface.set_buffer_scale(self.scale);
-        self.child = Some(PanelSurface { subsurface, surface });
+        self.child = Some(PanelSurface {
+            subsurface,
+            surface,
+        });
         self.viewport = Some(viewport);
         self.layer = Some(layer);
         self.configured = false;
@@ -314,7 +345,13 @@ impl State {
         let desired_height = self.ui.get_desired_height().ceil() as i32;
         let available = (self.width as i32, self.height as i32);
         let (px, py, panel_width, panel_height) = if self.ui.get_exit_menu() {
-            popup_geometry_with_width(self.output_size, available, self.position, desired_height, 144)
+            popup_geometry_with_width(
+                self.output_size,
+                available,
+                self.position,
+                desired_height,
+                144,
+            )
         } else {
             popup_geometry(self.output_size, available, self.position, desired_height)
         };
@@ -358,7 +395,8 @@ impl State {
         if self.frame_pending {
             return Ok(());
         }
-        let Some(layer_surface) = self.layer.as_ref().map(|layer| layer.wl_surface().clone()) else {
+        let Some(layer_surface) = self.layer.as_ref().map(|layer| layer.wl_surface().clone())
+        else {
             return Ok(());
         };
         if self.child.is_none() {
@@ -399,7 +437,9 @@ impl State {
             child.subsurface.set_position(px, py);
             child.surface.frame(qh, child.surface.clone());
             self.frame_pending = true;
-            child.surface.damage_buffer(0, 0, size.width as i32, size.height as i32);
+            child
+                .surface
+                .damage_buffer(0, 0, size.width as i32, size.height as i32);
             buffer.attach_to(&child.surface)?;
             child.surface.commit();
             layer.commit();
@@ -422,7 +462,11 @@ impl Drop for PanelSurface {
     }
 }
 
-fn render_frame(renderer: &SoftwareRenderer, pool: &mut SlotPool, size: PhysicalSize) -> Result<Buffer> {
+fn render_frame(
+    renderer: &SoftwareRenderer,
+    pool: &mut SlotPool,
+    size: PhysicalSize,
+) -> Result<Buffer> {
     let (buffer, canvas) = pool.create_buffer(
         size.width as i32,
         size.height as i32,
@@ -461,7 +505,12 @@ impl LineBufferProvider for ShmLines<'_> {
         render(scratch);
         let start = (line * self.width + range.start) * 4;
         let end = (line * self.width + range.end) * 4;
-        for (target, pixel) in self.canvas[start..end].as_chunks_mut::<4>().0.iter_mut().zip(scratch) {
+        for (target, pixel) in self.canvas[start..end]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(scratch)
+        {
             *target = [pixel.blue, pixel.green, pixel.red, pixel.alpha];
         }
     }
@@ -483,7 +532,8 @@ impl ActivationGeometry {
 
     fn local_position(&self, point: (i32, i32)) -> (i32, i32) {
         let convert = |value: i32, origin: i32, extent: i32, logical: i32| {
-            (((value - origin) as f64 * logical as f64 / extent.max(1) as f64).round() as i32).clamp(0, logical)
+            (((value - origin) as f64 * logical as f64 / extent.max(1) as f64).round() as i32)
+                .clamp(0, logical)
         };
         (
             convert(point.0, self.origin.0, self.extent.0, self.logical_size.0),
@@ -600,11 +650,19 @@ fn popup_geometry_with_width(
     let (x, y) = if horizontal_panel {
         (
             local_x - panel_width / 2,
-            if at_top { local_y + 8 } else { local_y - panel_height - 8 },
+            if at_top {
+                local_y + 8
+            } else {
+                local_y - panel_height - 8
+            },
         )
     } else {
         (
-            if at_left { local_x + 8 } else { local_x - panel_width - 8 },
+            if at_left {
+                local_x + 8
+            } else {
+                local_x - panel_width - 8
+            },
             local_y - panel_height / 2,
         )
     };
@@ -623,6 +681,8 @@ fn popup_geometry_with_width(
 fn scroll_delta(axis: AxisScroll) -> f32 {
     if axis.absolute != 0.0 {
         -(axis.absolute as f32)
+    } else if axis.value120 != 0 {
+        -(axis.value120 as f32 / 120.0 * 32.0)
     } else {
         -(axis.discrete as f32 * 32.0)
     }
@@ -630,13 +690,52 @@ fn scroll_delta(axis: AxisScroll) -> f32 {
 
 #[cfg(test)]
 mod geometry_tests {
-    use super::{ActivationGeometry, AxisScroll, popup_geometry, scroll_delta, xwayland_clients_scale};
+    use super::{
+        ActivationGeometry, AxisScroll, popup_geometry, scroll_delta, xwayland_clients_scale,
+    };
 
     #[test]
     fn scroll_delta_prefers_absolute_pixels_and_falls_back_to_discrete_steps() {
-        assert_eq!(scroll_delta(AxisScroll { absolute: 15.0, discrete: 1, stop: false }), -15.0);
-        assert_eq!(scroll_delta(AxisScroll { absolute: 0.0, discrete: -1, stop: false }), 32.0);
-        assert_eq!(scroll_delta(AxisScroll { absolute: 0.0, discrete: 0, stop: true }), 0.0);
+        assert_eq!(
+            scroll_delta(AxisScroll {
+                absolute: 15.0,
+                value120: 120,
+                discrete: 1,
+                ..Default::default()
+            }),
+            -15.0
+        );
+        assert_eq!(
+            scroll_delta(AxisScroll {
+                absolute: 0.0,
+                discrete: -1,
+                ..Default::default()
+            }),
+            32.0
+        );
+        assert_eq!(
+            scroll_delta(AxisScroll {
+                absolute: 0.0,
+                discrete: 0,
+                stop: true,
+                ..Default::default()
+            }),
+            0.0
+        );
+    }
+
+    #[test]
+    fn high_resolution_wheel_preserves_partial_steps_without_double_counting() {
+        for (value120, expected) in [(60, -16.0), (-120, 32.0)] {
+            assert_eq!(
+                scroll_delta(AxisScroll {
+                    value120,
+                    discrete: 1,
+                    ..Default::default()
+                }),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -646,7 +745,11 @@ mod geometry_tests {
             ((3072, 1728), (2400, 1692)),
             ((4096, 2304), (3200, 2256)),
         ] {
-            let geometry = ActivationGeometry { origin: (0, 0), extent, logical_size: (2048, 1152) };
+            let geometry = ActivationGeometry {
+                origin: (0, 0),
+                extent,
+                logical_size: (2048, 1152),
+            };
             assert!(geometry.contains(point));
             let position = geometry.local_position(point);
             assert_eq!(position, (1600, 1128));
@@ -658,21 +761,41 @@ mod geometry_tests {
 
     #[test]
     fn logical_coordinates_and_nonzero_screen_origins_are_preserved() {
-        let logical = ActivationGeometry { origin: (-1920, 0), extent: (1920, 1080), logical_size: (1920, 1080) };
+        let logical = ActivationGeometry {
+            origin: (-1920, 0),
+            extent: (1920, 1080),
+            logical_size: (1920, 1080),
+        };
         assert!(logical.contains((-320, 1050)));
         assert!(!logical.contains((100, 1050)));
         assert_eq!(logical.local_position((-320, 1050)), (1600, 1050));
-        let native = ActivationGeometry { origin: (1920, 0), extent: (2560, 1440), logical_size: (2048, 1152) };
+        let native = ActivationGeometry {
+            origin: (1920, 0),
+            extent: (2560, 1440),
+            logical_size: (2048, 1152),
+        };
         assert!(native.contains((3920, 1410)));
         assert_eq!(native.local_position((3920, 1410)), (1600, 1128));
     }
 
     #[test]
     fn plasma_coordinate_setting_respects_explicit_false_and_config_groups() {
-        assert_eq!(xwayland_clients_scale("[KScreen]\nXwaylandClientsScale=false\n"), Some(false));
-        assert_eq!(xwayland_clients_scale("[KScreen]\nXwaylandClientsScale=true\n"), Some(true));
-        assert_eq!(xwayland_clients_scale("[Other]\nXwaylandClientsScale=false\n"), None);
-        assert_eq!(xwayland_clients_scale("[KScreen][$i]\nXwaylandClientsScale[$i]=0\n"), Some(false));
+        assert_eq!(
+            xwayland_clients_scale("[KScreen]\nXwaylandClientsScale=false\n"),
+            Some(false)
+        );
+        assert_eq!(
+            xwayland_clients_scale("[KScreen]\nXwaylandClientsScale=true\n"),
+            Some(true)
+        );
+        assert_eq!(
+            xwayland_clients_scale("[Other]\nXwaylandClientsScale=false\n"),
+            None
+        );
+        assert_eq!(
+            xwayland_clients_scale("[KScreen][$i]\nXwaylandClientsScale[$i]=0\n"),
+            Some(false)
+        );
     }
 
     #[test]
@@ -749,8 +872,14 @@ impl CompositorHandler for State {
         surface: &wl_surface::WlSurface,
         scale: i32,
     ) {
-        if self.layer.as_ref().is_some_and(|layer| layer.wl_surface() == surface)
-            || self.child.as_ref().is_some_and(|child| &child.surface == surface)
+        if self
+            .layer
+            .as_ref()
+            .is_some_and(|layer| layer.wl_surface() == surface)
+            || self
+                .child
+                .as_ref()
+                .is_some_and(|child| &child.surface == surface)
         {
             self.scale = scale.max(1);
             if let Some(child) = &self.child {
@@ -763,14 +892,45 @@ impl CompositorHandler for State {
             self.update_geometry();
         }
     }
-    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _: u32) {
-        if self.child.as_ref().is_some_and(|child| &child.surface == surface) {
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
+    fn frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        if self
+            .child
+            .as_ref()
+            .is_some_and(|child| &child.surface == surface)
+        {
             self.frame_pending = false;
         }
     }
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
 }
 
 impl OutputHandler for State {
@@ -841,13 +1001,21 @@ impl PointerHandler for State {
         events: &[PointerEvent],
     ) {
         for event in events {
-            if self.layer.as_ref().is_some_and(|layer| layer.wl_surface() == &event.surface) {
+            if self
+                .layer
+                .as_ref()
+                .is_some_and(|layer| layer.wl_surface() == &event.surface)
+            {
                 if matches!(event.kind, PointerEventKind::Release { .. }) {
                     self.close();
                 }
                 continue;
             }
-            if !self.child.as_ref().is_some_and(|child| child.surface == event.surface) {
+            if !self
+                .child
+                .as_ref()
+                .is_some_and(|child| child.surface == event.surface)
+            {
                 continue;
             }
             let position = LogicalPosition::new(event.position.0 as f32, event.position.1 as f32);
@@ -856,7 +1024,8 @@ impl PointerHandler for State {
                     WindowEvent::PointerMoved { position }
                 }
                 PointerEventKind::Leave { .. } => WindowEvent::PointerExited,
-                PointerEventKind::Press { button, .. } | PointerEventKind::Release { button, .. } => {
+                PointerEventKind::Press { button, .. }
+                | PointerEventKind::Release { button, .. } => {
                     let button = match button {
                         0x110 => PointerEventButton::Left,
                         0x111 => PointerEventButton::Right,
@@ -869,13 +1038,21 @@ impl PointerHandler for State {
                         WindowEvent::PointerReleased { position, button }
                     }
                 }
-                PointerEventKind::Axis { horizontal, vertical, .. } => {
+                PointerEventKind::Axis {
+                    horizontal,
+                    vertical,
+                    ..
+                } => {
                     let delta_x = scroll_delta(horizontal);
                     let delta_y = scroll_delta(vertical);
                     if delta_x == 0.0 && delta_y == 0.0 {
                         continue;
                     }
-                    WindowEvent::PointerScrolled { position, delta_x, delta_y }
+                    WindowEvent::PointerScrolled {
+                        position,
+                        delta_x,
+                        delta_y,
+                    }
                 }
             };
             self.window.dispatch_event(input);
@@ -893,7 +1070,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wl_keyboard::Event::Key { key: 1, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } => {
+            wl_keyboard::Event::Key {
+                key: 1,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => {
                 if state.ui.get_dropdown_open() {
                     state.window.dispatch_event(WindowEvent::KeyPressed {
                         text: slint::platform::Key::Escape.into(),
@@ -903,21 +1084,33 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 }
             }
             wl_keyboard::Event::Enter { surface, .. }
-                if state.layer.as_ref().is_some_and(|layer| layer.wl_surface() == &surface) =>
+                if state
+                    .layer
+                    .as_ref()
+                    .is_some_and(|layer| layer.wl_surface() == &surface) =>
             {
                 state.focus_lost = false;
-                state.window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+                state
+                    .window
+                    .dispatch_event(WindowEvent::WindowActiveChanged(true));
                 if let Some(layer) = &state.layer {
                     layer.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
                     layer.commit();
                 }
             }
             wl_keyboard::Event::Leave { surface, .. }
-                if state.layer.as_ref().is_some_and(|layer| layer.wl_surface() == &surface) =>
+                if state
+                    .layer
+                    .as_ref()
+                    .is_some_and(|layer| layer.wl_surface() == &surface) =>
             {
                 state.focus_lost = true;
             }
-            wl_keyboard::Event::Key { key, state: WEnum::Value(key_state), .. } => {
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(key_state),
+                ..
+            } => {
                 use slint::platform::Key;
                 let text = match key {
                     15 => Key::Tab.into(),

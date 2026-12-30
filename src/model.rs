@@ -64,7 +64,9 @@ impl Device {
         source: &str,
     ) {
         let charging_only = percent.is_none() && level.is_none() && charging == Some(true);
-        if percent.is_some_and(|p| p > 100) || (percent.is_none() && level.is_none() && !charging_only) {
+        if percent.is_some_and(|p| p > 100)
+            || (percent.is_none() && level.is_none() && !charging_only)
+        {
             return;
         }
         self.percent = percent;
@@ -87,7 +89,9 @@ impl Device {
 
     pub fn source_label(&self, lang: ResolvedLanguage) -> String {
         match self.reading_time() {
-            Some(time) if self.poll_time => format!("{} · {} {time}", self.source, lang.t("polled_at")),
+            Some(time) if self.poll_time => {
+                format!("{} · {} {time}", self.source, lang.t("polled_at"))
+            }
             Some(time) => format!("{} · {time}", self.source),
             None => self.source.clone(),
         }
@@ -181,16 +185,39 @@ impl Device {
 }
 
 pub fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 pub fn expected() -> Vec<Device> {
     vec![
-        Device::new("zaopin", "ZAOPIN Z2 Max", "Connect the mouse and its USB receiver"),
-        Device::new("logitech", "Logitech G304", "Connect the mouse and its LIGHTSPEED receiver"),
-        Device::new("8bitdo", "8BitDo Pro 2", "Connect the controller over Bluetooth in X mode"),
-        Device::new("ciy", "CIY Tester 68", "The 2.4 GHz battery protocol is unconfirmed; checking system sources"),
-        Device::new("mchose", "MCHOSE V9 PRO", "Connect the headset and its USB receiver"),
+        Device::new(
+            "zaopin",
+            "ZAOPIN Z2 Max",
+            "Connect the mouse and its USB receiver",
+        ),
+        Device::new(
+            "logitech",
+            "Logitech G304",
+            "Connect the mouse and its LIGHTSPEED receiver",
+        ),
+        Device::new(
+            "8bitdo",
+            "8BitDo Pro 2",
+            "Connect the controller over Bluetooth in X mode",
+        ),
+        Device::new(
+            "ciy",
+            "CIY Tester 68",
+            "The 2.4 GHz battery protocol is unconfirmed; checking system sources",
+        ),
+        Device::new(
+            "mchose",
+            "MCHOSE V9 PRO",
+            "Connect the headset and its USB receiver",
+        ),
     ]
 }
 
@@ -202,7 +229,11 @@ pub fn identify(name: &str) -> Option<&'static str> {
         Some("logitech")
     } else if n.contains("8bitdo") || n.contains("8bit do") {
         Some("8bitdo")
-    } else if n.contains("tester68") || n.contains("tester 68") || n.contains("ciy68") || n.contains("ciy 68") {
+    } else if n.contains("tester68")
+        || n.contains("tester 68")
+        || n.contains("ciy68")
+        || n.contains("ciy 68")
+    {
         Some("ciy")
     } else if n.contains("mchose") && n.contains("v9") {
         Some("mchose")
@@ -218,15 +249,24 @@ mod tests {
     #[test]
     fn unknown_keyboard_is_not_misidentified_as_ciy() {
         assert_eq!(identify("MonsGeek Keyboard"), None);
-        assert_eq!(identify("G304 Lightspeed Wireless Gaming Mouse"), Some("logitech"));
+        assert_eq!(
+            identify("G304 Lightspeed Wireless Gaming Mouse"),
+            Some("logitech")
+        );
     }
 
     #[test]
     fn labels_format_cleanly_in_english_and_russian() {
         let mut device = Device::new("mouse", "ZAOPIN Z2 Max", "");
         device.reading(Some(12), None, Some(false), true, "USB HID");
-        assert_eq!(device.label(ResolvedLanguage::English), "low battery · ≈12%");
-        assert_eq!(device.label(ResolvedLanguage::Russian), "низкий заряд · ≈12%");
+        assert_eq!(
+            device.label(ResolvedLanguage::English),
+            "low battery · ≈12%"
+        );
+        assert_eq!(
+            device.label(ResolvedLanguage::Russian),
+            "низкий заряд · ≈12%"
+        );
 
         device.reading(None, Some("Низкий".into()), Some(false), true, "Bluetooth");
         assert!(device.is_low_battery());
@@ -234,7 +274,10 @@ mod tests {
         assert_eq!(device.label(ResolvedLanguage::Russian), "Низкий");
 
         device.reading(Some(22), None, Some(false), false, "USB HID");
-        assert_eq!(device.label_at(ResolvedLanguage::English, 25), "low battery · 22%");
+        assert_eq!(
+            device.label_at(ResolvedLanguage::English, 25),
+            "low battery · 22%"
+        );
         assert_eq!(device.label_at(ResolvedLanguage::English, 15), "22%");
     }
 }

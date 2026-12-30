@@ -3,7 +3,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
 };
-use zbus::{blocking::Connection, zvariant::OwnedValue};
+use zbus::{Connection, OwnedVariant};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,14 +25,20 @@ impl ThemePreference {
 }
 
 fn detect_system_theme(session: &Connection) -> ResolvedTheme {
-    portal_color_scheme(session).or_else(kde_color_scheme).unwrap_or(ResolvedTheme::Dark)
+    portal_color_scheme(session)
+        .or_else(kde_color_scheme)
+        .unwrap_or(ResolvedTheme::Dark)
 }
 
 pub fn resolve_themes(
     preference: ThemePreference,
     session: &Connection,
 ) -> (ResolvedTheme, ResolvedTheme) {
-    resolve_with(preference, || detect_system_theme(session), plasma_panel_theme)
+    resolve_with(
+        preference,
+        || detect_system_theme(session),
+        plasma_panel_theme,
+    )
 }
 
 fn resolve_with(
@@ -51,19 +57,18 @@ fn resolve_with(
 }
 
 fn portal_color_scheme(session: &Connection) -> Option<ResolvedTheme> {
-    let reply = session
-        .call_method(
-            Some("org.freedesktop.portal.Desktop"),
-            "/org/freedesktop/portal/desktop",
-            Some("org.freedesktop.portal.Settings"),
-            "Read",
-            &("org.freedesktop.appearance", "color-scheme"),
-        )
-        .ok()?;
-    let outer: OwnedValue = reply.body().deserialize().ok()?;
+    let reply = zbus::block_on(session.call_method(
+        Some("org.freedesktop.portal.Desktop"),
+        "/org/freedesktop/portal/desktop",
+        Some("org.freedesktop.portal.Settings"),
+        "Read",
+        &("org.freedesktop.appearance", "color-scheme"),
+    ))
+    .ok()?;
+    let outer: OwnedVariant = reply.body().deserialize().ok()?;
     let scheme = match &*outer {
-        zbus::zvariant::Value::U32(n) => Some(*n),
-        zbus::zvariant::Value::Value(inner) => u32::try_from(inner.as_ref()).ok(),
+        zbus::Variant::U32(n) => Some(*n),
+        zbus::Variant::Variant(inner) => u32::try_from(inner.as_ref()).ok(),
         _ => None,
     }?;
     match scheme {
@@ -74,20 +79,26 @@ fn portal_color_scheme(session: &Connection) -> Option<ResolvedTheme> {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    env::var_os("HOME").map(PathBuf::from).filter(|path| path.is_absolute())
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
 }
 
 pub(crate) fn is_valid_flatpak_id(id: &str) -> bool {
     !id.is_empty()
         && id.contains('.')
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 pub(crate) fn flatpak_app_id() -> Option<String> {
     if !Path::new("/.flatpak-info").is_file() {
         return None;
     }
-    env::var("FLATPAK_ID").ok().filter(|id| is_valid_flatpak_id(id))
+    env::var("FLATPAK_ID")
+        .ok()
+        .filter(|id| is_valid_flatpak_id(id))
 }
 
 pub(crate) fn xdg_config_home() -> Option<PathBuf> {
@@ -99,7 +110,9 @@ pub(crate) fn xdg_config_home() -> Option<PathBuf> {
 
 pub(crate) fn host_xdg_config_home() -> Option<PathBuf> {
     if flatpak_app_id().is_some() {
-        return home_dir().map(|path| path.join(".config")).or_else(xdg_config_home);
+        return home_dir()
+            .map(|path| path.join(".config"))
+            .or_else(xdg_config_home);
     }
     xdg_config_home()
 }
@@ -120,7 +133,11 @@ pub(crate) fn xdg_config_dirs() -> Vec<PathBuf> {
         dirs.push(host_config);
     }
     let system_dirs: Vec<PathBuf> = env::var_os("XDG_CONFIG_DIRS")
-        .map(|val| env::split_paths(&val).filter(|path| path.is_absolute()).collect())
+        .map(|val| {
+            env::split_paths(&val)
+                .filter(|path| path.is_absolute())
+                .collect()
+        })
         .unwrap_or_default();
     if system_dirs.is_empty() {
         dirs.push(PathBuf::from("/etc/xdg"));
@@ -144,7 +161,11 @@ fn xdg_data_dirs() -> Vec<PathBuf> {
         dirs.push(host_data);
     }
     let system_dirs: Vec<PathBuf> = env::var_os("XDG_DATA_DIRS")
-        .map(|val| env::split_paths(&val).filter(|path| path.is_absolute()).collect())
+        .map(|val| {
+            env::split_paths(&val)
+                .filter(|path| path.is_absolute())
+                .collect()
+        })
         .unwrap_or_default();
     if system_dirs.is_empty() {
         dirs.push(PathBuf::from("/usr/local/share"));
@@ -156,15 +177,19 @@ fn xdg_data_dirs() -> Vec<PathBuf> {
 }
 
 fn kde_color_scheme() -> Option<ResolvedTheme> {
-    xdg_config_dirs()
-        .into_iter()
-        .find_map(|dir| fs::read_to_string(dir.join("kdeglobals")).ok().and_then(|text| parse_kdeglobals_theme(&text)))
+    xdg_config_dirs().into_iter().find_map(|dir| {
+        fs::read_to_string(dir.join("kdeglobals"))
+            .ok()
+            .and_then(|text| parse_kdeglobals_theme(&text))
+    })
 }
 
 fn plasma_panel_theme() -> Option<ResolvedTheme> {
-    let theme_name = xdg_config_dirs()
-        .into_iter()
-        .find_map(|dir| fs::read_to_string(dir.join("plasmarc")).ok().and_then(|text| parse_plasmarc_theme_name(&text)))?;
+    let theme_name = xdg_config_dirs().into_iter().find_map(|dir| {
+        fs::read_to_string(dir.join("plasmarc"))
+            .ok()
+            .and_then(|text| parse_plasmarc_theme_name(&text))
+    })?;
     resolve_plasma_theme_from_dirs(&theme_name, &xdg_data_dirs())
 }
 
@@ -179,7 +204,9 @@ fn parse_plasmarc_theme_name(config: &str) -> Option<String> {
         if !in_theme {
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else { continue; };
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
         if key.trim().trim_end_matches("[$i]") == "name" {
             let trimmed = value.trim();
             if !trimmed.is_empty() {
@@ -190,7 +217,10 @@ fn parse_plasmarc_theme_name(config: &str) -> Option<String> {
     name
 }
 
-fn resolve_plasma_theme_from_dirs(theme_name: &str, data_dirs: &[PathBuf]) -> Option<ResolvedTheme> {
+fn resolve_plasma_theme_from_dirs(
+    theme_name: &str,
+    data_dirs: &[PathBuf],
+) -> Option<ResolvedTheme> {
     let trimmed = theme_name.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
         // Plasma's "default" (Breeze) style adapts to the active application color scheme.
@@ -226,14 +256,23 @@ fn parse_kdeglobals_theme(config: &str) -> Option<ResolvedTheme> {
             section = line;
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else { continue; };
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
         let key = key.trim();
         let value = value.trim();
         if section == "[Colors:Window]" && key == "BackgroundNormal" {
-            let rgb: Vec<u32> = value.split(',').filter_map(|part| part.trim().parse().ok()).collect();
+            let rgb: Vec<u32> = value
+                .split(',')
+                .filter_map(|part| part.trim().parse().ok())
+                .collect();
             if rgb.len() >= 3 {
                 let luminance = (rgb[0] * 299 + rgb[1] * 587 + rgb[2] * 114) / 1000;
-                bg_theme = Some(if luminance >= 128 { ResolvedTheme::Light } else { ResolvedTheme::Dark });
+                bg_theme = Some(if luminance >= 128 {
+                    ResolvedTheme::Light
+                } else {
+                    ResolvedTheme::Dark
+                });
             }
         } else if section == "[General]" && key == "ColorScheme" {
             let lower = value.to_ascii_lowercase();
@@ -254,8 +293,14 @@ mod tests {
     #[test]
     fn fixed_theme_skips_probes_and_default_panel_reuses_window_theme() {
         let light = ResolvedTheme::Light;
-        assert_eq!(resolve_with(ThemePreference::Light, || panic!(), || panic!()), (light, light));
-        assert_eq!(resolve_with(ThemePreference::System, || light, || None), (light, light));
+        assert_eq!(
+            resolve_with(ThemePreference::Light, || panic!(), || panic!()),
+            (light, light)
+        );
+        assert_eq!(
+            resolve_with(ThemePreference::System, || light, || None),
+            (light, light)
+        );
     }
 
     #[test]
@@ -276,7 +321,10 @@ mod tests {
             parse_kdeglobals_theme("[General]\nColorScheme=BreezeDark\n"),
             Some(ResolvedTheme::Dark)
         );
-        assert_eq!(parse_kdeglobals_theme("[Other]\nColorScheme=BreezeLight\n"), None);
+        assert_eq!(
+            parse_kdeglobals_theme("[Other]\nColorScheme=BreezeLight\n"),
+            None
+        );
     }
 
     #[test]
@@ -289,14 +337,24 @@ mod tests {
             parse_plasmarc_theme_name("[Theme][$i]\nname[$i]=default\n"),
             Some("default".into())
         );
-        assert_eq!(parse_plasmarc_theme_name("[Other]\nname=breeze-dark\n"), None);
+        assert_eq!(
+            parse_plasmarc_theme_name("[Other]\nname=breeze-dark\n"),
+            None
+        );
 
         let base = env::temp_dir().join(format!("battery-life-theme-test-{}", std::process::id()));
         let dark_dir = base.join("plasma/desktoptheme/custom-panel");
         fs::create_dir_all(&dark_dir).unwrap();
-        fs::write(dark_dir.join("colors"), "[Colors:Window]\nBackgroundNormal=20,22,24\n").unwrap();
+        fs::write(
+            dark_dir.join("colors"),
+            "[Colors:Window]\nBackgroundNormal=20,22,24\n",
+        )
+        .unwrap();
 
-        assert_eq!(resolve_plasma_theme_from_dirs("default", std::slice::from_ref(&base)), None);
+        assert_eq!(
+            resolve_plasma_theme_from_dirs("default", std::slice::from_ref(&base)),
+            None
+        );
         assert_eq!(
             resolve_plasma_theme_from_dirs("custom-panel", std::slice::from_ref(&base)),
             Some(ResolvedTheme::Dark)
@@ -309,7 +367,10 @@ mod tests {
             resolve_plasma_theme_from_dirs("breeze-light", &[]),
             Some(ResolvedTheme::Light)
         );
-        assert_eq!(resolve_plasma_theme_from_dirs("../escape", std::slice::from_ref(&base)), None);
+        assert_eq!(
+            resolve_plasma_theme_from_dirs("../escape", std::slice::from_ref(&base)),
+            None
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }
