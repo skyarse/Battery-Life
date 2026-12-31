@@ -126,12 +126,13 @@ jobs:
               ]
               has_build_changes = any(not is_non_build_path(p) for p in changed_files)
 
-          parents = git("rev-list", "--parents", "-n", "1", target_sha).split()
-          head_meta = git("log", "-1", "--format=%an%n%ae%n%s", target_sha).lower()
+          # A manually reviewed dependency PR can have a human merge author.
+          author = git("log", "-1", "--format=%an%n%ae", target_sha).lower()
+          subject = git("log", "-1", "--format=%s", target_sha).lower()
           is_dependabot_commit = (
               actor == "dependabot[bot]"
-              or "dependabot[bot]" in head_meta
-              or (len(parents) == 2 and "dependabot" in head_meta)
+              or "dependabot[bot]" in author
+              or "dependabot" in subject
           )
 
           should_release = False

@@ -14,9 +14,8 @@ use slint::{
     },
 };
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState},
-    delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry,
-    delegate_seat, delegate_shm, delegate_subcompositor,
+    compositor::{CompositorHandler, CompositorState, FrameCallbackData},
+    delegate_dispatch2, delegate_registry,
     output::{OutputHandler, OutputState},
     reexports::{
         calloop::{
@@ -435,7 +434,9 @@ impl State {
         if let Some(buffer) = frame.transpose()? {
             let (px, py, _, _) = self.panel_geometry.unwrap();
             child.subsurface.set_position(px, py);
-            child.surface.frame(qh, child.surface.clone());
+            child
+                .surface
+                .frame(qh, FrameCallbackData(child.surface.clone()));
             self.frame_pending = true;
             child
                 .surface
@@ -1147,13 +1148,7 @@ impl ProvidesRegistryState for State {
     registry_handlers![OutputState, SeatState];
 }
 
-delegate_compositor!(State);
-delegate_output!(State);
-delegate_shm!(State);
-delegate_seat!(State);
-delegate_pointer!(State);
-delegate_layer!(State);
 delegate_registry!(State);
-delegate_subcompositor!(State);
+delegate_dispatch2!(State);
 wayland_client::delegate_noop!(State: ignore WpViewporter);
 wayland_client::delegate_noop!(State: ignore WpViewport);
