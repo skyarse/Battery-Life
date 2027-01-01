@@ -367,8 +367,9 @@ jobs:
     permissions:
       contents: read
       security-events: write
-    uses: skyarse/ci-workflows/.github/workflows/trivy.yml@174745a0f540424747676ab57584236d6b623a5f # v1.1.0
+    uses: skyarse/ci-workflows/.github/workflows/trivy.yml@7cc365c77dd654e740cdff53b854055780722b17
     with:
+      source-sha: ${{ needs.prepare.outputs.target_sha }}
       title: Trivy pre-release scan (${{ github.ref_name }})
       appimage-artifact: Battery-Life-x86_64
       flatpak-artifact: Battery-Life-x86_64
@@ -391,6 +392,14 @@ jobs:
           name: Battery-Life-x86_64
           path: dist
 
+      - name: Confirm the Trivy security check is current before publishing
+        uses: skyarse/ci-workflows/.github/actions/trivy@7cc365c77dd654e740cdff53b854055780722b17
+        with:
+          phase: publish
+          valid-until: ${{ needs.security.outputs.valid-until }}
+          digest: ${{ needs.security.outputs.digest }}
+          package-dirs: |
+            dist
       - name: Publish stable release
         shell: bash
         working-directory: dist
