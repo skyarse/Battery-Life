@@ -78,6 +78,16 @@ fn portal_color_scheme(session: &Connection) -> Option<ResolvedTheme> {
     }
 }
 
+// Cargo can reuse a test binary built in a different, temporary checkout.
+pub(crate) fn source_assets() -> PathBuf {
+    if cfg!(any(test, debug_assertions))
+        && let Some(root) = env::var_os("CARGO_MANIFEST_DIR")
+    {
+        return PathBuf::from(root).join("packaging");
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging")
+}
+
 fn home_dir() -> Option<PathBuf> {
     env::var_os("HOME")
         .map(PathBuf::from)
@@ -289,6 +299,19 @@ fn parse_kdeglobals_theme(config: &str) -> Option<ResolvedTheme> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_test_binary_uses_assets_from_the_current_checkout() {
+        // Cargo runs each test binary in the package root, even for a shared target.
+        assert_eq!(
+            source_assets().canonicalize().unwrap(),
+            env::current_dir()
+                .unwrap()
+                .join("packaging")
+                .canonicalize()
+                .unwrap()
+        );
+    }
 
     #[test]
     fn fixed_theme_skips_probes_and_default_panel_reuses_window_theme() {

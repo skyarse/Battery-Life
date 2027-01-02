@@ -148,7 +148,7 @@ fn sound_path() -> Option<PathBuf> {
             .canonicalize()
             .ok()
     });
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/sounds/low-battery.wav");
+    let source = crate::theme::source_assets().join("sounds/low-battery.wav");
     let resolved = installed.or(Some(source)).filter(|path| path.is_file())?;
     if crate::theme::flatpak_app_id().is_some()
         && let Some(cache_root) = crate::theme::flatpak_cache_root()
@@ -270,7 +270,7 @@ mod tests {
 
     #[test]
     fn stage_sound_for_host_copies_wave_file() {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/sounds/low-battery.wav");
+        let source = crate::theme::source_assets().join("sounds/low-battery.wav");
         let cache =
             std::env::temp_dir().join(format!("battery-life-sound-stage-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache);

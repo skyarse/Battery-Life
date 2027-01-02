@@ -324,7 +324,7 @@ pub fn theme_path() -> String {
             .canonicalize()
             .ok()
     });
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/tray-icons");
+    let source = crate::theme::source_assets().join("tray-icons");
     let resolved = installed.unwrap_or(source);
     let host_visible = if crate::theme::flatpak_app_id().is_some()
         && let Some(cache_root) = crate::theme::flatpak_cache_root()
@@ -488,8 +488,7 @@ mod tests {
 
     #[test]
     fn icon_names_exist_for_every_orientation_style_and_level() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("packaging/tray-icons/hicolor/scalable/status");
+        let dir = crate::theme::source_assets().join("tray-icons/hicolor/scalable/status");
         for orientation in Orientation::OPTIONS {
             for style in Style::OPTIONS {
                 let appearance = Appearance {
@@ -515,7 +514,7 @@ mod tests {
 
     #[test]
     fn stage_icons_for_host_copies_status_svgs_to_cache() {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/tray-icons");
+        let source = crate::theme::source_assets().join("tray-icons");
         let cache =
             std::env::temp_dir().join(format!("battery-life-icons-stage-{}", std::process::id()));
         let _ = fs::remove_dir_all(&cache);
