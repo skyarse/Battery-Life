@@ -6,6 +6,8 @@ export PYTHONDONTWRITEBYTECODE=1
 # actionlint 1.7.12 predates the ubuntu-26.04 runner.
 SHELLCHECK_OPTS='--severity=warning' actionlint -ignore '^label "ubuntu-26\.04" is unknown\.'
 
+python3 -m unittest discover -s tests -p test_publish_release.py
+
 # Resolve the toolchain and native libraries even when Git starts in a plain shell.
 runner=()
 if command -v utaru-dev >/dev/null; then
